@@ -26,6 +26,7 @@ try:
     import psutil
     _PSUTIL = True
 except ImportError:
+    psutil = None  # type: ignore[assignment]
     _PSUTIL = False
 
 from watchdog.agents.base import WatchdogAgent

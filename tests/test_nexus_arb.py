@@ -18,8 +18,9 @@ import math
 import sys
 import os
 
-import numpy as np
 import pytest
+
+np = pytest.importorskip("numpy", reason="numpy not installed")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 

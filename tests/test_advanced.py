@@ -12,8 +12,9 @@ import json
 import os
 import sys
 
-import numpy as np
 import pytest
+
+np = pytest.importorskip("numpy", reason="numpy not installed")
 
 # ── Ensure project root is importable ─────────────────────────────────────────
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
