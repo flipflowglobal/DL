@@ -161,4 +161,13 @@ class ServiceAgent(WatchdogAgent):
 
     async def close(self) -> None:
         await self.stop()
+        if self._proc and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
         await self._http.aclose()

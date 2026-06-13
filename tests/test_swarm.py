@@ -5,12 +5,17 @@ tests/test_swarm.py
 Tests for SwarmOrchestrator: consensus, metrics, broadcast start/stop.
 """
 from __future__ import annotations
+import importlib
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 import pytest
 
+_NUMPY_AVAILABLE = importlib.util.find_spec("numpy") is not None
+_skip_numpy = pytest.mark.skipif(not _NUMPY_AVAILABLE, reason="numpy not installed")
 
+
+@_skip_numpy
 class TestSwarmOrchestrator:
 
     def _make_registry_with_agents(self, n: int = 3):
@@ -157,6 +162,7 @@ class TestTradingAgentReset:
         for key in ("id", "config", "wallet", "capital", "cycle_count", "trades_made"):
             assert key in snap, f"Missing key: {key}"
 
+    @_skip_numpy
     def test_snapshot_config_has_strategy(self):
         from intelligence.trading_agent import TradingAgent, TradingAgentConfig, Strategy
         agent = TradingAgent(TradingAgentConfig(strategy=Strategy.PPO))
@@ -166,6 +172,7 @@ class TestTradingAgentReset:
 
 class TestRegistryPersistence:
 
+    @_skip_numpy
     def test_save_and_load_registry(self, tmp_path):
         from intelligence.trading_agent import AgentRegistry, TradingAgentConfig, Strategy
         reg = AgentRegistry()

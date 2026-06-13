@@ -79,12 +79,14 @@ class WatchdogKernel:
         svc_interval:  float           = 10.0,
         db_interval:   float           = 60.0,
         res_interval:  float           = 30.0,
+        auto_restart:  bool            = True,
     ) -> None:
-        self.bus      = bus
-        self.strategy = strategy
-        self.mind     = mind
-        self.registry = AgentRegistry()
-        self._started = False
+        self.bus          = bus
+        self.strategy     = strategy
+        self.mind         = mind
+        self.registry     = AgentRegistry()
+        self._started     = False
+        self._auto_restart = auto_restart
 
         self._file_interval = file_interval
         self._svc_interval  = svc_interval
@@ -131,9 +133,17 @@ class WatchdogKernel:
         if not self._started:
             return
         logger.info("WatchdogKernel stopping …")
+        # Stop bus first so no new events are dispatched while tearing down
+        await self.bus.stop()
         for agent in self.registry:
             await agent.stop()
-        await self.bus.stop()
+        # Close HTTP clients / subprocesses after tasks are cancelled
+        for agent in self.registry:
+            if hasattr(agent, "close"):
+                try:
+                    await agent.close()
+                except Exception:
+                    pass
         self._started = False
         logger.info(
             "WatchdogKernel stopped — criticals=%d heals=%d consensus_rejects=%d",
@@ -347,7 +357,7 @@ class WatchdogKernel:
                 health_path  = cfg["health_path"],
                 bus          = self.bus,
                 interval     = self._svc_interval,
-                auto_restart = True,
+                auto_restart = self._auto_restart,
             )
             self.registry.register(agent)
         logger.info("Registered %d ServiceAgents", len(services))

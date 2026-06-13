@@ -22,11 +22,19 @@ Design Invariants:
 
 from nexus_arb.algorithms import (
     BellmanFordArb,
-    CMAES,
-    UnscentedKalmanFilter,
     ThompsonSamplingBandit,
-    TradingPolicy,
 )
+
+try:
+    from nexus_arb.algorithms import (
+        CMAES,
+        UnscentedKalmanFilter,
+        TradingPolicy,
+    )
+except (ImportError, TypeError):
+    CMAES = None
+    UnscentedKalmanFilter = None
+    TradingPolicy = None
 
 from .flash_loan_executor import (
     FlashLoanExecutor,

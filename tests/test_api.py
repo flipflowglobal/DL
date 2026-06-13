@@ -24,6 +24,8 @@ async def client():
     ) as ac:
         yield ac
 
+    await memory.close()
+
 
 async def test_health(client):
     r = await client.get("/health")
