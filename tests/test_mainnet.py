@@ -13,6 +13,8 @@ Tests cover:
   - Config: ALCHEMY_API_KEY → get_rpc_url() derivation
 """
 
+from __future__ import annotations
+
 import sys
 import os
 import pytest
@@ -596,3 +598,87 @@ class TestFlashLoanExecutor:
         t = step.to_tuple()
         assert len(t) == 6
         assert t[0] == DEX_UNISWAP_V3
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Live integration tests (require RPC_URL + PRIVATE_KEY; auto-skipped in CI)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture(scope="module")
+def _live_rpc_url() -> str:
+    url = os.getenv("RPC_URL", "")
+    if not url:
+        pytest.skip("RPC_URL not set")
+    return url
+
+
+@pytest.fixture(scope="module")
+def _live_private_key() -> str:
+    key = os.getenv("PRIVATE_KEY", "")
+    if not key:
+        pytest.skip("PRIVATE_KEY not set")
+    return key
+
+
+@pytest.fixture(scope="module")
+def _live_wallet_config(_live_rpc_url: str, _live_private_key: str):
+    from vault.wallet_config import WalletConfig
+    return WalletConfig(private_key=_live_private_key, rpc_url=_live_rpc_url)
+
+
+@pytest.mark.mainnet
+class TestLiveMarketData:
+    """Verify the CoinGecko price feed returns a plausible value."""
+
+    def test_live_price_is_positive(self):
+        from engine.market_data import MarketData
+        md = MarketData()
+        price = md.get_price()
+        assert isinstance(price, float)
+        assert price > 0, f"Expected positive ETH price, got {price}"
+
+    def test_live_price_in_reasonable_range(self):
+        """ETH price should be between $1 and $100,000 (sanity check)."""
+        from engine.market_data import MarketData
+        price = MarketData().get_price()
+        assert 1.0 < price < 100_000.0, f"ETH price {price} outside sanity range"
+
+
+@pytest.mark.mainnet
+class TestLiveWallet:
+    """Verify WalletConfig connects and reads balance correctly."""
+
+    def test_wallet_has_address(self, _live_wallet_config):
+        addr = _live_wallet_config.account.address
+        assert addr.startswith("0x")
+        assert len(addr) == 42
+
+    def test_balance_is_non_negative(self, _live_wallet_config):
+        balance = _live_wallet_config.get_balance_eth()
+        assert isinstance(balance, float)
+        assert balance >= 0.0
+
+    def test_network_id(self, _live_rpc_url: str):
+        from web3 import Web3
+        w3 = Web3(Web3.HTTPProvider(_live_rpc_url))
+        assert w3.is_connected(), "Web3 could not connect to RPC_URL"
+        chain_id = w3.eth.chain_id
+        assert isinstance(chain_id, int)
+        assert chain_id > 0
+
+
+@pytest.mark.mainnet
+class TestLiveDatabase:
+    """Verify the SQLite persistence layer works against real DB files."""
+
+    @pytest.mark.asyncio
+    async def test_memory_store_and_retrieve(self):
+        from intelligence.memory import memory
+        test_key = "__mainnet_test__"
+        test_val = "ping"
+        await memory.store("AUREON", test_key, test_val)
+        result = await memory.retrieve("AUREON", test_key)
+        assert result == test_val
+        # Clean up
+        await memory.store("AUREON", test_key, None)

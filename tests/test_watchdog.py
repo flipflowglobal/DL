@@ -431,81 +431,116 @@ class TestAgentRegistry:
 
 class TestWatchdogKernel:
 
+    @staticmethod
+    def _make_stubs(tmp_path):
+        """Create two minimal Python stub files for FileAgent discovery."""
+        a = tmp_path / "stub_a.py"
+        b = tmp_path / "stub_b.py"
+        a.write_text("# stub\n")
+        b.write_text("# stub\n")
+        return [a, b]
+
+    @staticmethod
+    def _patches(tmp_path):
+        from contextlib import ExitStack
+        from unittest.mock import patch
+        stubs    = TestWatchdogKernel._make_stubs(tmp_path)
+        _no_bin  = tmp_path / "no-bin"
+        _db_paths = [tmp_path / "a.db", tmp_path / "b.db"]
+        stack = ExitStack()
+        stack.enter_context(patch("watchdog.kernel.discover_python_files", return_value=stubs))
+        stack.enter_context(patch("watchdog.kernel._REPO_ROOT", tmp_path))
+        stack.enter_context(patch("watchdog.kernel._DB_PATHS", _db_paths))
+        stack.enter_context(patch("watchdog.kernel._DEX_ORACLE_BIN", _no_bin))
+        stack.enter_context(patch("watchdog.kernel._TX_ENGINE_BIN", _no_bin))
+        stack.enter_context(
+            patch("watchdog.agents.trade_agent.TradeLoopAgent._resolve", return_value=False)
+        )
+        return stack
+
     @pytest.mark.asyncio
-    async def test_kernel_starts_and_stops(self):
+    async def test_kernel_starts_and_stops(self, tmp_path):
         from watchdog.event_bus import EventBus
         from watchdog.healing.actions import HealingStrategy
         from watchdog.kernel import WatchdogKernel
         from watchdog.mind.sync import SharedMind
-        bus      = EventBus()
-        strategy = HealingStrategy()
-        mind     = SharedMind()
-        kernel   = WatchdogKernel(
-            bus           = bus,
-            strategy      = strategy,
-            mind          = mind,
-            file_interval = 9999.0,  # don't actually poll during test
-            svc_interval  = 9999.0,
-            db_interval   = 9999.0,
-            res_interval  = 9999.0,
-        )
-        await kernel.start()
-        assert kernel._started is True
-        assert len(kernel.registry) > 0    # at least file agents + others
-        snap = kernel.health_snapshot()
-        assert snap["started"] is True
-        assert snap["total_agents"] > 0
-        await kernel.stop()
-        assert kernel._started is False
+        with self._patches(tmp_path):
+            bus      = EventBus()
+            strategy = HealingStrategy()
+            mind     = SharedMind()
+            kernel   = WatchdogKernel(
+                bus           = bus,
+                strategy      = strategy,
+                mind          = mind,
+                file_interval = 9999.0,
+                svc_interval  = 9999.0,
+                db_interval   = 9999.0,
+                res_interval  = 9999.0,
+                auto_restart  = False,
+            )
+            await kernel.start()
+            assert kernel._started is True
+            assert len(kernel.registry) > 0
+            snap = kernel.health_snapshot()
+            assert snap["started"] is True
+            assert snap["total_agents"] > 0
+            await kernel.stop()
+            assert kernel._started is False
 
     @pytest.mark.asyncio
-    async def test_double_start_is_noop(self):
+    async def test_double_start_is_noop(self, tmp_path):
         from watchdog.event_bus import EventBus
         from watchdog.kernel import WatchdogKernel
         from watchdog.mind.sync import SharedMind
-        kernel = WatchdogKernel(
-            bus=EventBus(), mind=SharedMind(),
-            file_interval=9999.0, svc_interval=9999.0,
-            db_interval=9999.0, res_interval=9999.0,
-        )
-        await kernel.start()
-        count_before = len(kernel.registry)
-        await kernel.start()   # second call — must be noop
-        assert len(kernel.registry) == count_before
-        await kernel.stop()
+        with self._patches(tmp_path):
+            kernel = WatchdogKernel(
+                bus=EventBus(), mind=SharedMind(),
+                file_interval=9999.0, svc_interval=9999.0,
+                db_interval=9999.0, res_interval=9999.0,
+                auto_restart=False,
+            )
+            await kernel.start()
+            count_before = len(kernel.registry)
+            await kernel.start()
+            assert len(kernel.registry) == count_before
+            await kernel.stop()
 
     @pytest.mark.asyncio
-    async def test_health_snapshot_structure(self):
+    async def test_health_snapshot_structure(self, tmp_path):
         from watchdog.event_bus import EventBus
         from watchdog.kernel import WatchdogKernel
         from watchdog.mind.sync import SharedMind
-        kernel = WatchdogKernel(
-            bus=EventBus(), mind=SharedMind(),
-            file_interval=9999.0, svc_interval=9999.0,
-            db_interval=9999.0, res_interval=9999.0,
-        )
-        await kernel.start()
-        snap = kernel.health_snapshot()
-        for key in ("started", "total_agents", "critical_events",
-                    "heals_performed", "bus_stats", "mind", "agents"):
-            assert key in snap, f"Missing key: {key}"
-        assert isinstance(snap["agents"], list)
-        await kernel.stop()
+        with self._patches(tmp_path):
+            kernel = WatchdogKernel(
+                bus=EventBus(), mind=SharedMind(),
+                file_interval=9999.0, svc_interval=9999.0,
+                db_interval=9999.0, res_interval=9999.0,
+                auto_restart=False,
+            )
+            await kernel.start()
+            snap = kernel.health_snapshot()
+            for key in ("started", "total_agents", "critical_events",
+                        "heals_performed", "bus_stats", "mind", "agents"):
+                assert key in snap, f"Missing key: {key}"
+            assert isinstance(snap["agents"], list)
+            await kernel.stop()
 
     @pytest.mark.asyncio
-    async def test_mind_wired_to_all_agents(self):
+    async def test_mind_wired_to_all_agents(self, tmp_path):
         from watchdog.event_bus import EventBus
         from watchdog.kernel import WatchdogKernel
         from watchdog.mind.sync import SharedMind
-        kernel = WatchdogKernel(
-            bus=EventBus(), mind=SharedMind(),
-            file_interval=9999.0, svc_interval=9999.0,
-            db_interval=9999.0, res_interval=9999.0,
-        )
-        await kernel.start()
-        for agent in kernel.registry:
-            assert agent.mind is not None, f"Agent {agent.agent_id} has no mind bridge"
-        await kernel.stop()
+        with self._patches(tmp_path):
+            kernel = WatchdogKernel(
+                bus=EventBus(), mind=SharedMind(),
+                file_interval=9999.0, svc_interval=9999.0,
+                db_interval=9999.0, res_interval=9999.0,
+                auto_restart=False,
+            )
+            await kernel.start()
+            for agent in kernel.registry:
+                assert agent.mind is not None, f"Agent {agent.agent_id} has no mind bridge"
+            await kernel.stop()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
