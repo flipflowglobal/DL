@@ -14,20 +14,27 @@ Tests for new API endpoints:
   POST  /registry/load
 """
 from __future__ import annotations
+import importlib
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 import pytest
+
+_NUMPY_AVAILABLE = importlib.util.find_spec("numpy") is not None
+_skip_numpy = pytest.mark.skipif(not _NUMPY_AVAILABLE, reason="numpy not installed")
 
 
 @pytest.fixture()
 async def client():
     from httpx import AsyncClient, ASGITransport
     from main import app
+    from intelligence.memory import memory
+    await memory.init_db()
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
     ) as ac:
         yield ac
+    await memory.close()
 
 
 # ── PATCH /agents/{id} ────────────────────────────────────────────────────────
@@ -50,6 +57,7 @@ async def test_patch_agent_not_found(client):
     assert r.status_code == 404
 
 
+@_skip_numpy
 async def test_patch_agent_scan_interval(client):
     r = await client.post("/agents", json={"strategy": "ppo", "dry_run": True})
     agent_id = r.json()["agent_id"]
@@ -59,6 +67,7 @@ async def test_patch_agent_scan_interval(client):
 
 # ── POST /agents/batch ────────────────────────────────────────────────────────
 
+@_skip_numpy
 async def test_batch_create_agents(client):
     payload = {
         "agents": [

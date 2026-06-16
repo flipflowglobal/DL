@@ -16,12 +16,16 @@ Offline tests for the multi-agent trading system:
 
 from __future__ import annotations
 
+import importlib
 import sys
 import os
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+
+_NUMPY_AVAILABLE = importlib.util.find_spec("numpy") is not None
+_skip_numpy = pytest.mark.skipif(not _NUMPY_AVAILABLE, reason="numpy not installed")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -157,12 +161,14 @@ class TestTradingAgent:
         agent = TradingAgent(TradingAgentConfig(strategy=Strategy.ARB))
         assert isinstance(agent._algorithm, BellmanFordArb)
 
+    @_skip_numpy
     def test_ppo_algorithm_instantiated(self):
         from intelligence.trading_agent import TradingAgent, TradingAgentConfig, Strategy
         from nexus_arb.algorithms.ppo import TradingPolicy
         agent = TradingAgent(TradingAgentConfig(strategy=Strategy.PPO))
         assert isinstance(agent._algorithm, TradingPolicy)
 
+    @_skip_numpy
     def test_mean_reversion_algorithm_instantiated(self):
         from intelligence.trading_agent import TradingAgent, TradingAgentConfig, Strategy
         from nexus_arb.algorithms.cma_es import CMAES
@@ -175,6 +181,7 @@ class TestTradingAgent:
         agent = TradingAgent(TradingAgentConfig(strategy=Strategy.FLASH_LOAN))
         assert isinstance(agent._algorithm, ThompsonSamplingBandit)
 
+    @_skip_numpy
     def test_adaptive_algorithm_instantiated(self):
         from intelligence.trading_agent import TradingAgent, TradingAgentConfig, Strategy
         from nexus_arb.algorithms.ukf import UnscentedKalmanFilter
@@ -189,6 +196,7 @@ class TestTradingAgent:
         assert isinstance(action, str)
         assert isinstance(pnl, float)
 
+    @_skip_numpy
     def test_ppo_cycle_returns_action_and_pnl(self):
         from intelligence.trading_agent import TradingAgent, TradingAgentConfig, Strategy
         agent = TradingAgent(TradingAgentConfig(strategy=Strategy.PPO))
@@ -205,6 +213,7 @@ class TestTradingAgent:
         assert isinstance(action, str)
         assert isinstance(pnl, float)
 
+    @_skip_numpy
     def test_adaptive_cycle_returns_action(self):
         from intelligence.trading_agent import TradingAgent, TradingAgentConfig, Strategy
         agent = TradingAgent(TradingAgentConfig(strategy=Strategy.ADAPTIVE))
@@ -213,6 +222,7 @@ class TestTradingAgent:
         assert isinstance(action, str)
         assert isinstance(pnl, float)
 
+    @_skip_numpy
     def test_mean_reversion_cycle_returns_action(self):
         from intelligence.trading_agent import TradingAgent, TradingAgentConfig, Strategy
         agent = TradingAgent(TradingAgentConfig(strategy=Strategy.MEAN_REVERSION))
@@ -370,6 +380,7 @@ async def test_create_agent_auto_wallet(client):
     assert data["status"] == "idle"
 
 
+@_skip_numpy
 async def test_create_agent_all_strategies(client):
     for strategy in ("arb", "ppo", "mean_reversion", "flash_loan", "adaptive"):
         r = await client.post("/agents", json={"strategy": strategy, "dry_run": True})
@@ -390,6 +401,7 @@ async def test_list_agents_returns_count(client):
     assert isinstance(data["agents"], list)
 
 
+@_skip_numpy
 async def test_agent_performance_endpoint(client):
     create = await client.post("/agents", json={"strategy": "ppo", "dry_run": True})
     agent_id = create.json()["agent_id"]

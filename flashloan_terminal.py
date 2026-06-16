@@ -457,12 +457,13 @@ class FlashLoanTerminal:
               f"{'─' * 8}  {'─' * 10}  {'─' * 20}")
 
         for i, t in enumerate(self.portfolio.trades, 1):
-            ts = t.get("timestamp", "")[:19]
-            side = t.get("side", "?")
-            price = t.get("price_usd", 0)
-            amount = t.get("amount_eth", 0)
-            value = t.get("value_usd", 0)
-            tx = t.get("tx_hash") or "—"
+            td = t.to_dict() if hasattr(t, "to_dict") else t
+            ts = (td.get("timestamp", "") if isinstance(td, dict) else getattr(t, "timestamp", ""))[:19]
+            side = td.get("side", "?") if isinstance(td, dict) else getattr(t, "side", "?")
+            price = td.get("price_usd", 0) if isinstance(td, dict) else getattr(t, "price_usd", 0)
+            amount = td.get("amount_eth", 0) if isinstance(td, dict) else getattr(t, "amount_eth", 0)
+            value = td.get("value_usd", 0) if isinstance(td, dict) else getattr(t, "value_usd", 0)
+            tx = (td.get("tx_hash") if isinstance(td, dict) else getattr(t, "tx_hash", None)) or "—"
             if len(tx) > 20:
                 tx = tx[:17] + "…"
             print(f"  {i:>3}  {ts:>20}  {side:>10}  ${price:>9,.2f}  "
