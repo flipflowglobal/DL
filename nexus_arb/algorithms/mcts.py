@@ -20,7 +20,7 @@ AMAF (All Moves As First) prior optional for action generalisation.
 from __future__ import annotations
 
 import math
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional
 
 import random as _random
 

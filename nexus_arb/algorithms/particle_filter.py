@@ -136,7 +136,7 @@ class ParticleFilter:
         p_mean  = float(w @ P[:, 0])
         p_std   = float(np.sqrt(w @ (P[:, 0] - p_mean) ** 2))
         v_mean  = float(w @ P[:, 1])
-        vol_mean = float(np.exp(w @ P[:, 2]))
+        vol_mean = float(w @ np.exp(P[:, 2]))
         ess = 1.0 / float(np.sum(w ** 2))
         return ParticleState(
             price_mean=p_mean, price_std=p_std,

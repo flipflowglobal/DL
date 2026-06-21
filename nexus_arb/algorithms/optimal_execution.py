@@ -26,10 +26,8 @@ Extensions:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
-
-import math as _math
+from dataclasses import dataclass
+from typing import List, Tuple
 
 
 @dataclass

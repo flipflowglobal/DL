@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional, Tuple
 
 
 @dataclass
@@ -100,7 +99,7 @@ class AvellanedaStoikov:
         skew = q * g * sig**2 * tau / 2
 
         bid = r - half_spread - skew
-        ask = r + half_spread - skew
+        ask = r + half_spread + skew
 
         if self.tick_size > 0:
             bid = math.floor(bid / self.tick_size) * self.tick_size

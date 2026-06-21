@@ -69,7 +69,6 @@ class TestAgentBaseStatus:
 
     @pytest.mark.asyncio
     async def test_status_populated_after_poll(self):
-        from watchdog.event_bus import EventSeverity, EventType
         agent = self._make_concrete_agent()
         bus = agent.bus
         await bus.start()
@@ -150,7 +149,7 @@ class TestFileAgent:
         trigger = _make_event(event_type=EventType.FILE_MISSING)
         with patch("watchdog.agents.file_agent.subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(returncode=0)
-            result = await agent.heal(trigger)
+            await agent.heal(trigger)
         mock_run.assert_called_once()
         assert "git" in mock_run.call_args[0][0]
 
@@ -228,10 +227,7 @@ class TestResourceAgent:
     async def test_check_returns_event(self):
         from watchdog.event_bus import EventSeverity
         agent = self._make_agent()
-        try:
-            import psutil  # noqa: F401
-        except ImportError:
-            pytest.skip("psutil not installed")
+        pytest.importorskip("psutil", reason="psutil not installed")
         event = await agent.check()
         assert event.severity in (EventSeverity.INFO, EventSeverity.WARNING, EventSeverity.CRITICAL)
 
@@ -247,7 +243,6 @@ class TestResourceAgent:
     @pytest.mark.asyncio
     async def test_heal_cpu_runs_gc(self):
         from watchdog.event_bus import EventType
-        import gc
         agent = self._make_agent()
         trigger = _make_event(event_type=EventType.RESOURCE_CPU_HIGH)
         with patch("gc.collect") as mock_gc:
@@ -367,7 +362,7 @@ class TestTradeLoopAgent:
 
     @pytest.mark.asyncio
     async def test_check_critical_when_loop_stopped_unexpectedly(self):
-        from watchdog.event_bus import EventSeverity, EventType
+        from watchdog.event_bus import EventSeverity
         agent = self._make_agent()
         agent.set_expected_running(True)
 

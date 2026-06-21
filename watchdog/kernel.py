@@ -133,16 +133,17 @@ class WatchdogKernel:
         if not self._started:
             return
         logger.info("WatchdogKernel stopping …")
-        # Stop bus first so no new events are dispatched while tearing down
-        await self.bus.stop()
+        # Stop agents first so all teardown events are published before the bus drains
         for agent in self.registry:
             await agent.stop()
-        # Close HTTP clients / subprocesses after tasks are cancelled
+        # Drain and stop the event bus after agents have finished publishing
+        await self.bus.stop()
+        # Release HTTP clients / subprocesses now that tasks are fully cancelled
         for agent in self.registry:
             if hasattr(agent, "close"):
                 try:
                     await agent.close()
-                except Exception:
+                except BaseException:
                     pass
         self._started = False
         logger.info(

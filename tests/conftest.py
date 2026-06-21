@@ -25,12 +25,14 @@ the environment-variable-controlled base URL (defaults to a harmless
 localhost address) so no HTTPS handshakes are attempted even if
 monkeypatching is somehow bypassed.
 """
+# ruff: noqa: E402
 
 from __future__ import annotations
 
 import json
 import os
 import sys
+from urllib.parse import urlparse
 
 import pytest
 
@@ -146,9 +148,10 @@ except ImportError:
 
 try:
     import httpx as _httpx_module
-    _real_httpx_get = None  # set lazily after monkeypatching
+    _OrigAsyncClient = _httpx_module.AsyncClient
 except ImportError:
     _httpx_module = None
+    _OrigAsyncClient = None
 
 
 # ── Autouse fixture ───────────────────────────────────────────────────────────
@@ -165,13 +168,29 @@ def mock_external_apis(monkeypatch: pytest.MonkeyPatch) -> None:
     # ── Patch requests.get ────────────────────────────────────────────────────
     if _requests_module is not None:
         def _safe_get(url: str, *args, **kwargs) -> _MockRequestsResponse:
-            from urllib.parse import urlparse
             host = urlparse(str(url)).hostname or ""
             if host in _BLOCKED_HOSTS:
                 return _MockRequestsResponse(_mock_response_for(url))
             return _real_requests_get(url, *args, **kwargs)  # type: ignore[misc]
 
         monkeypatch.setattr(_requests_module, "get", _safe_get)
+
+    # ── Patch httpx.AsyncClient for blocked external hosts ────────────────────
+    if _httpx_module is not None and _OrigAsyncClient is not None:
+        class _MockedAsyncClient(_OrigAsyncClient):  # type: ignore[valid-type]
+            async def get(self, url, **kwargs):
+                host = urlparse(str(url)).hostname or ""
+                if host in _BLOCKED_HOSTS:
+                    return _MockHttpxResponse(_mock_response_for(str(url)))
+                return await super().get(url, **kwargs)
+
+            async def request(self, method, url, **kwargs):
+                host = urlparse(str(url)).hostname or ""
+                if host in _BLOCKED_HOSTS:
+                    return _MockHttpxResponse(_mock_response_for(str(url)))
+                return await super().request(method, url, **kwargs)
+
+        monkeypatch.setattr(_httpx_module, "AsyncClient", _MockedAsyncClient)
 
     # ── Patch MarketData.COINGECKO_URL ────────────────────────────────────────
     try:
@@ -184,9 +203,6 @@ def mock_external_apis(monkeypatch: pytest.MonkeyPatch) -> None:
         )
     except Exception:
         pass   # market_data not importable — skip
-
-    # ── httpx is patched test-by-test via pytest-httpx when needed ────────────
-    # (tests that use httpx.AsyncClient get their own fixture from pytest-httpx)
 
 
 @pytest.fixture
