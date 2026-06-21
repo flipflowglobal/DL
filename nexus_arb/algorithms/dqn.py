@@ -21,7 +21,7 @@ Training
 """
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
 import numpy as np
 
@@ -185,9 +185,9 @@ class DeepQNetwork:
 
         # Backprop through adv stream (simplified; val stream omitted for brevity)
         h = _relu(self._enc2.forward(_relu(self._enc1.forward(s))))
-        ah = _relu(self._adv1.forward(h))
+        adv1_pre = self._adv1.forward(h)
         dA  = self._adv2.backward(grad)
-        dah = dA * _relu_grad(self._adv1.forward(h))
+        dah = dA * _relu_grad(adv1_pre)
         self._adv1.backward(dah)
 
         for layer in (self._enc1, self._enc2, self._val1, self._val2, self._adv1, self._adv2):

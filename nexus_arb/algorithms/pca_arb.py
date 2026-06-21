@@ -27,7 +27,7 @@ Online update: incremental SVD using rank-1 updates (Brand 2006 approximation).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional
 
 import numpy as np
 

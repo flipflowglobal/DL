@@ -3,7 +3,6 @@ import sys
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'hinsdale'))
 
-import pytest
 from hinsdale import Hinsdale, _py_disassemble, _py_fallback
 
 # Real Aureon FlashLoanArbitrage bytecode (from flowx/Hinsdale_1 test suite)

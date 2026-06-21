@@ -12,8 +12,6 @@ Supported curves:
 from __future__ import annotations
 
 import enum
-import math
-from dataclasses import dataclass
 
 
 class BondingCurveType(enum.Enum):

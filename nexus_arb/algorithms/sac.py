@@ -192,7 +192,6 @@ class SoftActorCritic:
         q1_s = self.critic1.forward(s, activate_last=False)
         q2_s = self.critic2.forward(s, activate_last=False)
         min_q = np.minimum(q1_s, q2_s)
-        actor_loss = (probs_s * (alpha * lp_s - min_q)).mean()
         g_actor = (alpha * (lp_s + 1) - min_q) * probs_s / B
         self.actor.backward(g_actor)
         self.actor.step(self.lr)

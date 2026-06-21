@@ -7,9 +7,6 @@ from __future__ import annotations
 import asyncio
 import sys
 import types
-from pathlib import Path
-from unittest.mock import MagicMock, patch
-
 import pytest
 
 
