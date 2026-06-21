@@ -81,10 +81,18 @@ class BlackScholes:
 
     def greeks(self, option_type: str = "call") -> Greeks:
         d1, d2 = self._d1_d2()
+        is_call = option_type == "call"
+        if math.isnan(d1):
+            # At expiry (T=0 or sigma=0): delta is binary on moneyness; all other Greeks vanish
+            if is_call:
+                delta = 1.0 if self.S > self.K else 0.0
+            else:
+                delta = -1.0 if self.S < self.K else 0.0
+            return Greeks(delta=delta, gamma=0.0, theta=0.0, vega=0.0, rho=0.0)
+
         sT = math.sqrt(max(self.T, 1e-10))
         nd1 = self._n(d1)
         disc = math.exp(-self.r * self.T)
-        is_call = option_type == "call"
 
         delta = self._N(d1) if is_call else self._N(d1) - 1.0
         gamma = nd1 / (self.S * self.sigma * sT)

@@ -78,13 +78,26 @@ class MarkovChain:
     def mixing_time(self, eps: float = 0.01) -> int:
         """Smallest t s.t. max_i d_TV(P^t(i,·), π) < eps."""
         pi = self.stationary_distribution()
-        Pt = np.eye(self.n)
-        for t in range(1, 10_000):
-            Pt = Pt @ self.P
-            tv = np.max(np.sum(np.abs(Pt - pi), axis=1)) / 2
-            if tv < eps:
-                return t
-        return 10_000
+
+        def _tv(t: int) -> float:
+            return float(np.max(np.sum(np.abs(np.linalg.matrix_power(self.P, t) - pi), axis=1)) / 2)
+
+        # Exponential search for upper bracket: O(log(t_mix) · n³)
+        hi = 1
+        while hi < 10_000 and _tv(hi) >= eps:
+            hi = min(hi * 2, 10_000)
+        if _tv(hi) >= eps:
+            return 10_000
+
+        # Binary search within [hi//2, hi]: O(log(t_mix) · n³)
+        lo = hi // 2
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if _tv(mid) < eps:
+                hi = mid
+            else:
+                lo = mid + 1
+        return lo
 
     def expected_return_time(self, state: int) -> float:
         pi = self.stationary_distribution()

@@ -142,10 +142,10 @@ class LSTMPredictor:
             dc_next = dc * ca["f"]
 
             dz = np.concatenate([
-                do * ca["o"] * (1 - ca["o"]),
+                df * ca["f"] * (1 - ca["f"]),
                 di * ca["i"] * (1 - ca["i"]),
                 dg * (1 - ca["g"]**2),
-                df * ca["f"] * (1 - ca["f"]),
+                do * ca["o"] * (1 - ca["o"]),
             ])
             dW  += np.outer(dz, ca["xh"])
             db  += dz
@@ -153,7 +153,9 @@ class LSTMPredictor:
             dh_next = dxh[self.d:]
 
         np.clip(dW,   -5, 5, out=dW)
+        np.clip(db,   -5, 5, out=db)
         np.clip(dW_y, -5, 5, out=dW_y)
+        np.clip(db_y, -5, 5, out=db_y)
         self._adam_step(dW, db, dW_y, db_y)
         self._losses.append(loss)
         return loss
