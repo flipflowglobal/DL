@@ -81,8 +81,14 @@ PY_MIN=$(echo "$PY_VER" | cut -d. -f2)
 info "Python $PY_VER — OK"
 
 # ── 5. pip / build tools ──────────────────────────────────────────────────────
-info "Upgrading pip / setuptools / wheel …"
-"$PYTHON_BIN" -m pip install --upgrade pip setuptools wheel
+# Termux blocks 'pip install --upgrade pip' to protect the system python-pip package.
+# We use a venv in termux-setup.sh where upgrade is unrestricted, so just skip here.
+info "Checking pip / setuptools / wheel …"
+"$PYTHON_BIN" -m pip install --upgrade pip setuptools wheel 2>/dev/null || {
+    warn "pip upgrade blocked by Termux (system package protection) — using current version"
+    "$PYTHON_BIN" -m pip install setuptools wheel --quiet 2>/dev/null || true
+}
+info "pip $("$PYTHON_BIN" -m pip --version | awk '{print \$2}') — ready"
 
 # ── 6. Core scientific packages (heavy builds — done here once) ───────────────
 info "Installing numpy and Cython (ARM64-compatible builds) …"
@@ -109,16 +115,24 @@ info "Installing supplemental packages (aiohttp, rich, aiofiles) …"
     --quiet
 
 # ── 8. Optional requirements ──────────────────────────────────────────────────
+# psutil: needs C headers — install via pkg, not pip (avoids ARM64 build failure)
+info "Installing psutil via pkg (ARM64-safe) …"
+pkg install -y python-psutil 2>/dev/null && info "  + psutil (via pkg)" || warn "  - psutil unavailable via pkg (monitoring features degraded)"
+
 if [[ -f requirements-optional.txt ]]; then
-    info "Installing Termux-safe optional dependencies (skipping playwright) …"
+    info "Installing Termux-safe optional dependencies …"
     while IFS= read -r dep; do
         [[ -z "$dep" || "$dep" =~ ^# ]] && continue
-        pkg_name=$(echo "$dep" | awk '{print $1}')
-        [[ "${pkg_name,,}" == *playwright* ]] && warn "  Skipping playwright (not available on Android)" && continue
-        if "$PYTHON_BIN" -m pip install "$pkg_name" --quiet 2>/dev/null; then
+        pkg_name=$(echo "$dep" | awk '{print $1}' | cut -d'>' -f1 | cut -d'=' -f1 | cut -d'<' -f1)
+        # Skip packages that don't build on ARM64 or require system install
+        case "${pkg_name,,}" in
+            playwright*) warn "  Skipping playwright (not available on Android)"; continue ;;
+            psutil*)     info "  Skipping psutil (already installed via pkg)"; continue ;;
+        esac
+        if "$PYTHON_BIN" -m pip install "$dep" --quiet 2>/dev/null; then
             info "  + $pkg_name"
         else
-            warn "  - $pkg_name unavailable (skipping)"
+            warn "  - $pkg_name build failed (skipping)"
         fi
     done < requirements-optional.txt
 fi

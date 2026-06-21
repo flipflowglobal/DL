@@ -96,7 +96,7 @@ info "Python $PY_VER — OK"
 step "Virtual environment ($VENV_PATH)"
 if [[ ! -d "$VENV_PATH" ]]; then
     info "Creating venv at $VENV_PATH …"
-    "$PYTHON" -m venv "$VENV_PATH"
+    "$PYTHON" -m venv "$VENV_PATH" || die "venv creation failed. Try: pkg install python"
 fi
 # shellcheck source=/dev/null
 source "$VENV_PATH/bin/activate"
@@ -106,7 +106,14 @@ info "venv active: $(which python)"
 
 # ── Step 4: pip / build tools ─────────────────────────────────────────────────
 step "pip + build tools"
-"$PIP" install --upgrade pip setuptools wheel --quiet
+# Termux blocks 'pip install --upgrade pip' on the system pip (python-pip package).
+# Inside a venv the pip is independent and upgrade is always allowed.
+# The || guard here is a safety net in case the venv pip is also restricted.
+"$PIP" install --upgrade pip setuptools wheel --quiet || {
+    warn "pip upgrade blocked — using current version (this is fine on Termux)"
+    "$PIP" install setuptools wheel --quiet 2>/dev/null || true
+}
+info "pip $(\"$PIP\" --version | awk '{print \$2}') — ready"
 info "pip $(pip --version | awk '{print $2}') — ready"
 
 # ── Step 5: Python dependencies ───────────────────────────────────────────────
