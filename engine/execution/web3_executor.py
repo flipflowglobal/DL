@@ -41,6 +41,7 @@ class Web3Executor:
         *,
         max_fee_gwei: float = 100.0,
         priority_fee_gwei: float = 2.0,
+        dry_run: bool = False,
     ) -> str:
         """
         Sign and broadcast an EIP-1559 ETH transfer.
@@ -50,10 +51,15 @@ class Web3Executor:
             amount_eth:        ETH to send (not wei).
             max_fee_gwei:      EIP-1559 maxFeePerGas ceiling (Gwei).
             priority_fee_gwei: EIP-1559 miner tip (Gwei).
+            dry_run:           if True, log intent without broadcasting.
 
         Returns:
-            Hex transaction hash (0x-prefixed).
+            Hex transaction hash (0x-prefixed), or zero-hash in dry_run.
         """
+        if dry_run:
+            logger.info("[DRY_RUN] Would send %.6f ETH → %s (not broadcast)", amount_eth, to_address)
+            return "0x" + "0" * 64
+
         from_addr = self.wallet.account.address
         to_addr   = Web3.to_checksum_address(to_address)
         value_wei = self.w3.to_wei(amount_eth, "ether")

@@ -44,6 +44,10 @@ pydantic>=2.0.0
 # ── Terminal UI ───────────────────────────────────────────────────────────────
 rich>=13.0.0             # colourful tables and progress bars in termux-run.sh
 
+# ── Advanced math (optional) ──────────────────────────────────────────────────
+# Uncomment to enable GARCH volatility, bonding-curve, and cost-model modules:
+# scipy>=1.10.0
+
 # ── Testing ───────────────────────────────────────────────────────────────────
 pytest>=8.0.0
 pytest-asyncio>=0.23.0

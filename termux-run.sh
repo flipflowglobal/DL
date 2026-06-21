@@ -79,7 +79,7 @@ show_banner() {
     echo -e "  ${BOLD}│${NC}  8  Run test suite                                     ${BOLD}│${NC}"
     echo -e "  ${BOLD}│${NC}  9  System status check                                ${BOLD}│${NC}"
     echo -e "  ${BOLD}│${NC} 10  Check balance (check_balance.py)                   ${BOLD}│${NC}"
-    echo -e "  ${BOLD}│${NC} 11  nexus_arb scanner                                  ${BOLD}│${NC}"
+    echo -e "  ${BOLD}│${NC} 11  Flash loan arb (trade.py --flash)                   ${BOLD}│${NC}"
     echo -e "  ${BOLD}│${NC} 12  DL_SYSTEM multi-agent                              ${BOLD}│${NC}"
     echo -e "  ${BOLD}│${NC}  q  Quit                                               ${BOLD}│${NC}"
     echo -e "  ${BOLD}└─────────────────────────────────────────────────────┘${NC}"
@@ -147,9 +147,9 @@ for k,v in checks.items():
             info "Checking wallet balance …"
             "$PYTHON" check_balance.py
             ;;
-        11|nexus)
-            info "Starting nexus_arb scanner …"
-            "$PYTHON" -m nexus_arb.main
+        11|nexus|flash-arb)
+            info "Starting flash loan arbitrage (trade.py --flash, DRY_RUN=${DRY}) …"
+            "$PYTHON" trade.py --flash
             ;;
         12|dlsystem)
             info "Starting DL_SYSTEM multi-agent …"

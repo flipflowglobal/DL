@@ -252,6 +252,7 @@ def run(live: bool = False, flash: bool = False) -> None:
                                     amount_eth=TRADE_SIZE_ETH,
                                     slippage=0.005,
                                     expected_usdc=opp["buy_price"] * TRADE_SIZE_ETH,
+                                    dry_run=DRY_RUN,
                                 )
                                 portfolio.log_trade("ARB_BUY", eth_price, TRADE_SIZE_ETH, tx)
                                 risk.record_trade()
@@ -278,6 +279,7 @@ def run(live: bool = False, flash: bool = False) -> None:
                                     amount_eth=TRADE_SIZE_ETH,
                                     slippage=0.005,
                                     expected_usdc=eth_price * TRADE_SIZE_ETH * 0.995,
+                                    dry_run=DRY_RUN,
                                 )
                                 portfolio.log_trade("BUY", eth_price, TRADE_SIZE_ETH, tx)
                                 risk.record_trade()
@@ -295,6 +297,7 @@ def run(live: bool = False, flash: bool = False) -> None:
                                 amount_usdc=usdc_amount,
                                 slippage=0.005,
                                 expected_eth=TRADE_SIZE_ETH * 0.995,
+                                dry_run=DRY_RUN,
                             )
                             portfolio.log_trade("SELL", eth_price, TRADE_SIZE_ETH, tx)
                             risk.record_trade()

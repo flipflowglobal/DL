@@ -41,14 +41,20 @@ from engine.mainnet.transaction_manager import TransactionManager
 
 logger = logging.getLogger("aureon.swap_executor")
 
-# ── Mainnet contract addresses ────────────────────────────────────────────────
+# ── Contract addresses (chain-aware via env) ──────────────────────────────────
+# Defaults are Ethereum mainnet. Override in .env for other networks:
+#   WETH_ADDRESS=0xC558DBdd856501FCd9aaF1E62eae57A9F0629a3c  # Sepolia
+#   USDC_ADDRESS=0x94a9D9AC8a22534E3FaCa9F4e7F2E2cf85d5E4C8  # Sepolia
 
-# SwapRouter02 supports both V2 and V3 routing and is the recommended router
 SWAP_ROUTER  = os.getenv(
     "UNISWAP_ROUTER_ADDRESS", "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
 )
-WETH_ADDRESS = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
-USDC_ADDRESS = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+WETH_ADDRESS = os.getenv(
+    "WETH_ADDRESS", "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+)
+USDC_ADDRESS = os.getenv(
+    "USDC_ADDRESS", "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+)
 
 ROUTER_ABI = [
     {
@@ -126,6 +132,7 @@ class SwapExecutor:
         slippage:      float           = 0.005,
         expected_usdc: Optional[float] = None,
         wait:          bool            = True,
+        dry_run:       bool            = False,
     ) -> str:
         """
         Sell ``amount_eth`` ETH for USDC on Uniswap V3.
@@ -137,11 +144,17 @@ class SwapExecutor:
         expected_usdc : quoted USDC output; used to compute amountOutMinimum.
                         If None, min_out = 0 (any output accepted — risky on mainnet).
         wait          : if True, waits for on-chain confirmation (default True)
+        dry_run       : if True, log intent and return zero-hash without broadcasting
 
         Returns
         -------
-        Hex transaction hash string (confirmed if wait=True).
+        Hex transaction hash string (confirmed if wait=True), or zero-hash in dry_run.
         """
+        if dry_run:
+            logger.info("[DRY_RUN] Would swap %.6f ETH → USDC on chain %s (not broadcast)",
+                        amount_eth, os.getenv("CHAIN_ID", "1"))
+            return "0x" + "0" * 64
+
         amount_in = self.w3.to_wei(amount_eth, "ether")
 
         min_out = (
@@ -187,6 +200,7 @@ class SwapExecutor:
         slippage:     float           = 0.005,
         expected_eth: Optional[float] = None,
         wait:         bool            = True,
+        dry_run:      bool            = False,
     ) -> str:
         """
         Sell ``amount_usdc`` USDC for ETH (WETH) on Uniswap V3.
@@ -197,11 +211,17 @@ class SwapExecutor:
         slippage     : max acceptable slippage (default 0.5 %)
         expected_eth : quoted ETH output for min-out calculation
         wait         : wait for on-chain confirmation (default True)
+        dry_run      : if True, log intent and return zero-hash without broadcasting
 
         Returns
         -------
-        Hex transaction hash string.
+        Hex transaction hash string, or zero-hash in dry_run.
         """
+        if dry_run:
+            logger.info("[DRY_RUN] Would swap %.2f USDC → ETH on chain %s (not broadcast)",
+                        amount_usdc, os.getenv("CHAIN_ID", "1"))
+            return "0x" + "0" * 64
+
         amount_in = int(amount_usdc * 1e6)   # USDC has 6 decimals
         min_out   = (
             self.w3.to_wei(expected_eth * (1 - slippage), "ether")
