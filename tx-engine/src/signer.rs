@@ -160,7 +160,7 @@ impl TxEngine {
         let provider = self.provider.as_ref().ok_or(TxError::Rpc("No provider".into()))?;
         let from     = self.from.ok_or(TxError::Wallet("No wallet address".into()))?;
 
-        let to = tx.to.clone().map(|t| format!("{:?}", t)).unwrap_or_default();
+        let to = tx.to.map(|t| format!("{:?}", t)).unwrap_or_default();
         let value_eth = {
             let wei: u128 = tx.value.map(|v| u128::try_from(v).unwrap_or(0)).unwrap_or(0);
             wei as f64 / 1e18
