@@ -79,8 +79,10 @@ show_banner() {
     echo -e "  ${BOLD}│${NC}  8  Run test suite                                     ${BOLD}│${NC}"
     echo -e "  ${BOLD}│${NC}  9  System status check                                ${BOLD}│${NC}"
     echo -e "  ${BOLD}│${NC} 10  Check balance (check_balance.py)                   ${BOLD}│${NC}"
-    echo -e "  ${BOLD}│${NC} 11  Flash loan arb (trade.py --flash)                   ${BOLD}│${NC}"
+    echo -e "  ${BOLD}│${NC} 11  Nexus arb engine (Bellman-Ford, GARCH, Kelly)      ${BOLD}│${NC}"
     echo -e "  ${BOLD}│${NC} 12  DL_SYSTEM multi-agent                              ${BOLD}│${NC}"
+    echo -e "  ${BOLD}│${NC} 13  Liquidation scanner (Aave V3, zero capital)        ${BOLD}│${NC}"
+    echo -e "  ${BOLD}│${NC} 14  Flash arb engine (multi-DEX, pattern recognition)  ${BOLD}│${NC}"
     echo -e "  ${BOLD}│${NC}  q  Quit                                               ${BOLD}│${NC}"
     echo -e "  ${BOLD}└─────────────────────────────────────────────────────┘${NC}"
     echo
@@ -155,6 +157,53 @@ for k,v in checks.items():
             info "Starting DL_SYSTEM multi-agent …"
             "$PYTHON" DL_SYSTEM/main.py
             ;;
+        13|liquidation|liq)
+            info "Starting Aave V3 liquidation scanner (DRY_RUN=${DRY}) …"
+            "$PYTHON" - <<'PY'
+import asyncio, os
+from dotenv import load_dotenv
+load_dotenv()
+from web3 import Web3
+from nexus_arb.revenue.liquidation_scanner import LiquidationScanner
+
+rpc = os.getenv("RPC_URL") or exit("RPC_URL not set in .env")
+w3  = Web3(Web3.HTTPProvider(rpc))
+eth_price = float(os.getenv("FALLBACK_ETH_PRICE", "2000"))
+executor  = os.getenv("LIQUIDATION_EXECUTOR_ADDRESS", "")
+dry_run   = os.getenv("DRY_RUN", "true").lower() != "false"
+min_profit = float(os.getenv("MIN_PROFIT_USD", "5"))
+
+scanner = LiquidationScanner(w3, executor_addr=executor or None, eth_price_usd=eth_price)
+
+candidates = []  # replace with actual addresses from your event index or The Graph
+print(f"[liquidation] dry_run={dry_run} chain={scanner.chain_id} min_profit=${min_profit}")
+asyncio.run(scanner.run_loop(
+    candidate_accounts=candidates,
+    tx_manager=None,
+    scan_interval=int(os.getenv("SCAN_INTERVAL", "12")),
+    min_profit_usd=min_profit,
+    dry_run=dry_run,
+))
+PY
+            ;;
+        14|nexus-arb|flash-arb)
+            info "Starting Nexus flash arb engine (DRY_RUN=${DRY}) …"
+            "$PYTHON" - <<'PY'
+import asyncio, os
+from dotenv import load_dotenv
+load_dotenv()
+from web3 import Web3
+from nexus_arb.revenue.flash_arb_engine import FlashArbEngine
+
+rpc = os.getenv("RPC_URL") or exit("RPC_URL not set in .env")
+w3  = Web3(Web3.HTTPProvider(rpc))
+dry_run = os.getenv("DRY_RUN", "true").lower() != "false"
+
+engine = FlashArbEngine(w3, dry_run=dry_run)
+print(f"[flash-arb] dry_run={dry_run} chain={engine.chain_id}")
+asyncio.run(engine.run())
+PY
+            ;;
         q|quit|exit)
             info "Goodbye"
             exit 0
@@ -173,7 +222,7 @@ fi
 
 while true; do
     show_banner
-    read -rp "  Select [1-12 / q]: " CHOICE
+    read -rp "  Select [1-14 / q]: " CHOICE
     echo
     run_action "${CHOICE:-q}"
     echo
