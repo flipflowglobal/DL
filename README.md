@@ -802,3 +802,19 @@ AUREON_ENV=test pytest tests/ -q    # skips mainnet/integration tests
 
 Proprietary — © Darcel King. All rights reserved.
 Unauthorised use, reproduction, or distribution is strictly prohibited.
+
+---
+
+### Revenue Tracking & Monitoring
+
+This project integrates the Omaga Revenue System for on-chain revenue tracking,
+RPC health monitoring, and reconciliation reporting.
+
+**Key modules:**
+- `revenue_system/revenue_recording.py` — Record flash arbitrage trades to SQLite
+- `revenue_system/chain_monitor_fixed.py` — RPC health daemon (6 chains)
+- `revenue_system/revenue_reconciliation.py` — On-chain balance verification
+- `database/revenue_schema.sql` — Database schema (7 tables, auto-aggregation triggers)
+- `scripts/deploy_termux.sh` — Universal Termux deployment script
+
+See `docs/README_REVENUE_SYSTEM.md` for full documentation.
