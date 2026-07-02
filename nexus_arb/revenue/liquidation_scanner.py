@@ -573,7 +573,23 @@ class LiquidationScanner:
                 if opps:
                     log.info("Found %d liquidation opportunity(s)", len(opps))
                     for opp in opps:
-                        await self.execute(opp, tx_manager, dry_run=dry_run)
+                        # Enforce a non-zero ON-CHAIN profit floor so a
+                        # break-even liquidation (one where MEV extraction has
+                        # eroded the estimated edge down to ~0 between scan and
+                        # execution) reverts on-chain instead of burning gas
+                        # for no gain. Expressed in the debt asset's base units;
+                        # the scanner values profit in USD assuming the debt
+                        # asset is ~$1 (true for the stablecoin debt that
+                        # dominates Aave liquidations), so we use the same basis
+                        # here. Require the realised profit to be at least half
+                        # the USD threshold.
+                        min_profit_wei = int(
+                            min_profit_usd * 0.5 * (10 ** opp.debt_decimals)
+                        )
+                        await self.execute(
+                            opp, tx_manager, dry_run=dry_run,
+                            min_profit_wei=min_profit_wei,
+                        )
                 else:
                     log.debug("No liquidation opportunities this cycle")
             except Exception as exc:

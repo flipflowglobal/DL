@@ -216,10 +216,20 @@ def run(live: bool = False, flash: bool = False) -> None:
                 print(f"  FLASH ARB: cycle={nexus_result.cycle} profit={est_profit_pct:.3f}%  est ${est_profit_usd:.2f}")
                 if est_profit_usd >= MIN_PROFIT_USD and risk.can_trade():
                     try:
+                        # On-chain profit floor (WETH wei): require realised
+                        # net profit to be at least half the off-chain estimate
+                        # so a trade whose edge has been eroded by MEV between
+                        # detection and execution reverts on-chain instead of
+                        # burning gas for ~0 gain. The flash-borrowed asset is
+                        # WETH, so the floor is denominated in WETH wei.
+                        min_profit_wei = int(
+                            (est_profit_usd / max(eth_price, 1e-9)) * 1e18 * 0.5
+                        )
                         receipt = flash_executor.execute_from_result(
                             nexus_result,
                             borrow_amount_eth=FLASH_LOAN_AMOUNT_ETH,
                             dry_run=DRY_RUN,
+                            min_profit_wei=max(min_profit_wei, 0),
                         )
                         if receipt and hasattr(receipt, "tx_hash"):
                             portfolio.log_trade("FLASH_ARB", eth_price, FLASH_LOAN_AMOUNT_ETH, receipt.tx_hash)

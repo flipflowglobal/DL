@@ -330,10 +330,17 @@ class FlashLoanTerminal:
         # Execute
         print(f"\n  {_c('Executing flash loan…', _CYAN)}")
         try:
+            # On-chain profit floor (WETH wei): require realised net profit to
+            # be at least half the off-chain estimate so an MEV-eroded trade
+            # reverts on-chain instead of burning gas for ~0 gain.
+            min_profit_wei = int(
+                (est_profit / max(eth_price or 0, 1e-9)) * 1e18 * 0.5
+            ) if eth_price else 0
             receipt = self.flash_executor.execute_from_result(
                 result,
                 borrow_amount_eth=FLASH_LOAN_AMOUNT,
                 dry_run=DRY_RUN,
+                min_profit_wei=max(min_profit_wei, 0),
             )
 
             if receipt and hasattr(receipt, "tx_hash"):

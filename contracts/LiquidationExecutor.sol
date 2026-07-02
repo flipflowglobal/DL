@@ -133,6 +133,9 @@ contract LiquidationExecutor is IFlashLoanSimpleReceiver {
     address public immutable swapRouter;
     bool    public paused;
 
+    // Reentrancy guard status (1 = not entered, 2 = entered).
+    uint256 private _reentrancyStatus = 1;
+
     // ── Events ────────────────────────────────────────────────────────────────
     event LiquidationExecuted(
         address indexed borrower,
@@ -159,6 +162,17 @@ contract LiquidationExecutor is IFlashLoanSimpleReceiver {
     modifier whenNotPaused() {
         require(!paused, "LE: paused");
         _;
+    }
+
+    /// @dev Defense-in-depth against reentrancy via malicious token hooks
+    ///      during the collateral swap. Applied to the Aave callback and
+    ///      withdrawals — NOT to flashLiquidate(), because it legitimately
+    ///      nests into executeOperation() within the same transaction.
+    modifier nonReentrant() {
+        require(_reentrancyStatus == 1, "LE: reentrant call");
+        _reentrancyStatus = 2;
+        _;
+        _reentrancyStatus = 1;
     }
 
     // ── Constructor ───────────────────────────────────────────────────────────
@@ -215,7 +229,7 @@ contract LiquidationExecutor is IFlashLoanSimpleReceiver {
         uint256 premium,     // Aave flash-loan fee
         address initiator,
         bytes calldata params
-    ) external override onlyPool returns (bool) {
+    ) external override onlyPool nonReentrant returns (bool) {
         require(initiator == address(this), "LE: invalid initiator");
         _processLiquidation(asset, amount, premium, params);
         return true;
@@ -299,7 +313,7 @@ contract LiquidationExecutor is IFlashLoanSimpleReceiver {
     // ── Admin ─────────────────────────────────────────────────────────────────
 
     /// Withdraw any ERC-20 token (profit or stuck tokens) to owner.
-    function withdraw(address token) external onlyOwner {
+    function withdraw(address token) external onlyOwner nonReentrant {
         uint256 bal = IERC20(token).balanceOf(address(this));
         require(bal > 0, "LE: nothing to withdraw");
         IERC20(token).safeTransfer(owner, bal);
@@ -307,7 +321,7 @@ contract LiquidationExecutor is IFlashLoanSimpleReceiver {
     }
 
     /// Sweep native ETH sent accidentally.
-    function withdrawEth() external onlyOwner {
+    function withdrawEth() external onlyOwner nonReentrant {
         uint256 bal = address(this).balance;
         require(bal > 0, "LE: no ETH");
         (bool ok, ) = payable(owner).call{value: bal}("");
