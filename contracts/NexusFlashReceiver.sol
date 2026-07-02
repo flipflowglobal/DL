@@ -171,6 +171,9 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
     bool    public paused;
     uint256 public minDeadlineBuffer = 30; // seconds buffer before step deadline
 
+    // Reentrancy guard status (1 = not entered, 2 = entered).
+    uint256 private _reentrancyStatus = 1;
+
     // ── Events ────────────────────────────────────────────────────────────────
     event FlashExecuted(address indexed asset, uint256 borrowed, uint256 profit, uint256 steps);
     event ProfitWithdrawn(address indexed token, address indexed to, uint256 amount);
@@ -190,6 +193,17 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
     modifier whenNotPaused() {
         require(!paused, "NFR: paused");
         _;
+    }
+
+    /// @dev Defense-in-depth against reentrancy via malicious token hooks
+    ///      during swap steps. Applied to the Aave callback and withdrawals —
+    ///      NOT to initiate(), because initiate() legitimately nests into
+    ///      executeOperation() within the same transaction via the Aave pool.
+    modifier nonReentrant() {
+        require(_reentrancyStatus == 1, "NFR: reentrant call");
+        _reentrancyStatus = 2;
+        _;
+        _reentrancyStatus = 1;
     }
 
     // ── Constructor ───────────────────────────────────────────────────────────
@@ -261,7 +275,7 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
         uint256 premium,
         address initiator,
         bytes calldata params
-    ) external override onlyPool returns (bool) {
+    ) external override onlyPool nonReentrant returns (bool) {
         require(initiator == address(this), "NFR: invalid initiator");
 
         (bytes memory stepsEncoded, uint256 minProfit) =
@@ -420,7 +434,7 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
     // ── Admin ─────────────────────────────────────────────────────────────────
 
     /// Withdraw any ERC-20 token (profit or stuck tokens) to owner.
-    function withdraw(address token) external onlyOwner {
+    function withdraw(address token) external onlyOwner nonReentrant {
         uint256 bal = IERC20(token).balanceOf(address(this));
         require(bal > 0, "NFR: nothing to withdraw");
         IERC20(token).safeTransfer(owner, bal);
@@ -428,7 +442,7 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
     }
 
     /// Sweep native ETH sent accidentally.
-    function withdrawEth() external onlyOwner {
+    function withdrawEth() external onlyOwner nonReentrant {
         uint256 bal = address(this).balance;
         require(bal > 0, "NFR: no ETH");
         (bool ok, ) = payable(owner).call{value: bal}("");

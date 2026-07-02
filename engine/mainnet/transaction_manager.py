@@ -256,10 +256,23 @@ class TransactionManager:
         """
         Sign and broadcast a transaction. Returns the tx hash hex string.
         Does NOT wait for confirmation — use send_and_confirm() for that.
+
+        On broadcast failure the local nonce counter is invalidated so the
+        next build_tx() re-syncs it from chain. build_tx() consumes a local
+        nonce before the tx is broadcast, so a failed send (network error,
+        underpriced, etc.) would otherwise leave the counter one ahead of the
+        chain — a permanent gap that stalls every subsequent transaction.
+        Clearing the cached counter here keeps the bot self-healing; it only
+        drops the in-memory value (the next build re-fetches the pending count
+        from chain) and never disturbs any already-broadcast transaction.
         """
         signed   = self._account.sign_transaction(tx)
         tx_bytes = signed.raw_transaction
-        tx_hash  = self._w3.eth.send_raw_transaction(tx_bytes)
+        try:
+            tx_hash  = self._w3.eth.send_raw_transaction(tx_bytes)
+        except Exception:
+            self.reset_nonce()
+            raise
         return tx_hash.hex() if isinstance(tx_hash, bytes) else tx_hash
 
     # ── confirmation polling ───────────────────────────────────────────────────
