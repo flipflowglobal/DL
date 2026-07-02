@@ -71,6 +71,63 @@ def _require_profit_wallet() -> list:
     return [Web3.to_checksum_address(PROFIT_WALLET)]
 
 
+# Verified Aave V3 Pool addresses per chain (source: github.com/bgd-labs/aave-address-book).
+# Arbitrum and Polygon share an address due to identical CREATE2 deployment.
+_AAVE_POOL_BY_CHAIN = {
+    1:        "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2",
+    42161:    "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
+    137:      "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
+    11155111: "0x6Ae43d3271ff6888e7Fc43Fd7321a503ff738951",
+}
+# Uniswap V3 SwapRouter (deadline-based ABI) — same address across all 4 chains
+# above (source: github.com/Uniswap/v3-periphery deploys.md).
+_UNISWAP_V3_ROUTER = "0xE592427A0AEce92De3Edee1F18E0157C05861564"
+
+
+def _current_chain_id() -> int:
+    return int(os.getenv("CHAIN_ID", "1"))
+
+
+def _require_aave_pool() -> list:
+    """Return [checksummed Aave V3 Pool address] for the configured CHAIN_ID."""
+    chain_id = _current_chain_id()
+    pool = _AAVE_POOL_BY_CHAIN.get(chain_id)
+    if not pool:
+        raise ValueError(
+            f"No verified Aave V3 Pool address for chain_id={chain_id}. "
+            f"Supported: {sorted(_AAVE_POOL_BY_CHAIN)}"
+        )
+    return [Web3.to_checksum_address(pool)]
+
+
+def _require_aave_pool_and_router() -> list:
+    """Return [checksummed Aave V3 Pool, checksummed Uniswap V3 SwapRouter]."""
+    chain_id = _current_chain_id()
+    pool = _AAVE_POOL_BY_CHAIN.get(chain_id)
+    if not pool:
+        raise ValueError(
+            f"No verified Aave V3 Pool address for chain_id={chain_id}. "
+            f"Supported: {sorted(_AAVE_POOL_BY_CHAIN)}"
+        )
+    return [Web3.to_checksum_address(pool), Web3.to_checksum_address(_UNISWAP_V3_ROUTER)]
+
+
+def _load_contract_source(filename: str) -> str:
+    """Load Solidity source from the contracts/ directory."""
+    path = SOL_DIR / filename
+    if not path.exists():
+        raise FileNotFoundError(f"Contract source not found: {path}")
+    return path.read_text()
+
+
+# Maps contract name -> the .env variable its deployed address is written to.
+CONTRACT_ENV_VAR = {
+    "FlashLoanArbitrage":  "FLASH_RECEIVER_ADDRESS",
+    "NexusFlashReceiver":  "FLASH_RECEIVER_ADDRESS",
+    "LiquidationExecutor": "LIQUIDATION_EXECUTOR_ADDRESS",
+}
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # SOLIDITY SOURCE REGISTRY
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -145,7 +202,28 @@ contract FlashLoanArbitrage {
         "constructor_args": lambda: _require_profit_wallet(),
         "optimize_runs": 1_000_000,
         "solc_version":  "0.8.20",
-    }
+    },
+    "NexusFlashReceiver": {
+        # Loaded from contracts/NexusFlashReceiver.sol — multi-DEX flash-loan
+        # arbitrage receiver (up to 8 sequential swap steps: UniV3, SushiV2,
+        # Curve, Balancer, Camelot). Zero external package dependencies —
+        # compiles standalone via solcx.compile_source().
+        "source": _load_contract_source("NexusFlashReceiver.sol"),
+        # Constructor takes: (address aavePool)
+        "constructor_args": _require_aave_pool,
+        "optimize_runs": 1_000_000,
+        "solc_version":  "0.8.20",
+    },
+    "LiquidationExecutor": {
+        # Loaded from contracts/LiquidationExecutor.sol — zero-capital Aave V3
+        # flash-liquidation executor. See nexus_arb/revenue/liquidation_scanner.py
+        # for the scanner that supplies opportunities to this contract.
+        "source": _load_contract_source("LiquidationExecutor.sol"),
+        # Constructor takes: (address aavePool, address swapRouter)
+        "constructor_args": _require_aave_pool_and_router,
+        "optimize_runs": 1_000_000,
+        "solc_version":  "0.8.20",
+    },
 }
 
 
@@ -513,22 +591,23 @@ def save_artifacts(name: str, compiled: dict, address: str):
     bin_path.write_text(compiled["bytecode"])
     addr_path.write_text(address)
 
-    # Update .env — write FLASH_RECEIVER_ADDRESS
+    # Update .env — write the address var appropriate to this contract
+    env_var = CONTRACT_ENV_VAR.get(name, "FLASH_RECEIVER_ADDRESS")
     env_path = Path(__file__).parent / ".env"
     if env_path.exists():
         lines   = env_path.read_text().splitlines(keepends=True)
         updated = []
         found   = False
         for line in lines:
-            if line.startswith("FLASH_RECEIVER_ADDRESS="):
-                updated.append(f"FLASH_RECEIVER_ADDRESS={address}\n")
+            if line.startswith(f"{env_var}="):
+                updated.append(f"{env_var}={address}\n")
                 found = True
             else:
                 updated.append(line)
         if not found:
-            updated.append(f"\nFLASH_RECEIVER_ADDRESS={address}\n")
+            updated.append(f"\n{env_var}={address}\n")
         env_path.write_text("".join(updated))
-        log.info("[ENV] FLASH_RECEIVER_ADDRESS=%s written to .env", address)
+        log.info("[ENV] %s=%s written to .env", env_var, address)
 
     log.info("[ARTIFACTS] %s → %s", name, BUILD_DIR)
     log.info("  ABI:     %s", abi_path)
@@ -630,7 +709,7 @@ def main():
         save_artifacts(name, compiled, address)
         print()
         print(f"  ✓ {name} deployed at {address}")
-        print(f"  ✓ FLASH_RECEIVER_ADDRESS updated in .env")
+        print(f"  ✓ {CONTRACT_ENV_VAR.get(name, 'FLASH_RECEIVER_ADDRESS')} updated in .env")
         print(f"  ✓ ABI saved to build/solidity/{name}.abi.json")
     else:
         print()

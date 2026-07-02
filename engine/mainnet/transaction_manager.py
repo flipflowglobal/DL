@@ -465,8 +465,8 @@ class TransactionManager:
         if current >= amount_wei:
             return None   # sufficient allowance
 
-        calldata = token.encodeABI(
-            fn_name="approve",
+        calldata = token.encode_abi(
+            "approve",
             args=[Web3.to_checksum_address(spender), 2 ** 256 - 1],
         )
         tx = self.build_tx(

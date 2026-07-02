@@ -74,7 +74,7 @@ TOKENS_ETH: Dict[str, str] = {
 # ── Token registry (Arbitrum One) ─────────────────────────────────────────────
 TOKENS_ARB: Dict[str, str] = {
     "WETH": "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
-    "USDC": "0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC",
+    "USDC": "0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8",
     "USDT": "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
     "DAI":  "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
     "WBTC": "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f",
@@ -462,6 +462,15 @@ class FlashArbEngine:
         if not cycle:
             return None
 
+        # The engine is parameterised by a single ETH-denominated loan size
+        # (self.loan_amount_eth), so only cycles that flash-borrow WETH are
+        # executable. Reject anything else rather than submit a 0-amount
+        # flash loan (which would revert on-chain, but should never be
+        # attempted in the first place).
+        if cycle[0] != "WETH":
+            log.debug("Cycle %s does not start with WETH — skipping (unsupported borrow asset)", cycle)
+            return None
+
         loan_eth               = self.loan_amount_eth
         gross_pct, net_usd, mc = self._calc_profit(cycle, weight, loan_eth)
 
@@ -477,7 +486,7 @@ class FlashArbEngine:
         kelly = self._kelly(mc, net_usd, loan_eth * eth_price)
         borrow_token = cycle[0]
         borrow_addr  = self._tokens.get(borrow_token, "")
-        borrow_amt   = Web3.to_wei(loan_eth, "ether") if borrow_token == "WETH" else 0
+        borrow_amt   = Web3.to_wei(loan_eth, "ether")
 
         return ArbOpportunity(
             path=cycle,
@@ -531,20 +540,14 @@ class FlashArbEngine:
                         log.info("[DRY_RUN] Would execute %d-hop flash arb", len(opp.path) - 1)
                     else:
                         try:
-                            from nexus_arb.bellman_ford import ArbRoute
-                            route = ArbRoute(
-                                path=opp.path,
+                            min_profit_wei = int(
+                                (opp.net_profit_usd / max(eth_price, 1e-9)) * WAD * 0.5
+                            )  # require on-chain profit >= 50% of the off-chain estimate
+                            receipt = self.flash_executor.execute_route(
                                 addresses=opp.addresses,
                                 fees=opp.fees,
-                                log_weight_sum=0.0,
-                                gross_profit_pct=opp.gross_profit_pct,
-                                net_profit_usd=opp.net_profit_usd,
-                                mc_viable_prob=opp.mc_viable_prob,
-                                kelly_fraction=opp.kelly_fraction,
-                            )
-                            receipt = await self.flash_executor.execute_route(
-                                route,
-                                borrow_amount_eth=self.loan_amount_eth,
+                                borrow_amount_wei=opp.borrow_amount,
+                                min_profit_wei=max(min_profit_wei, 0),
                                 dry_run=False,
                             )
                             if receipt:

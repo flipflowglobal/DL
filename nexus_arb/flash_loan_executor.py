@@ -3,65 +3,63 @@
 """
 nexus_arb/flash_loan_executor.py — Python executor for NexusFlashReceiver.sol.
 
-Converts an ArbitrageOpportunity (from Bellman-Ford) into on-chain calldata
-and submits the `executeArbitrage()` transaction via the TransactionManager.
+Converts a token-cycle arbitrage route into on-chain calldata and submits
+the `initiate()` transaction via the TransactionManager.
 
-Architecture:
-  1. ArbitrageOpportunity describes a token cycle + pools
-  2. FlashLoanExecutor encodes each pool as a SwapStep struct
-  3. Calls NexusFlashReceiver.executeArbitrage(asset, amount, steps[])
+The ABI encoded here matches contracts/NexusFlashReceiver.sol exactly
+(verified with solc 0.8.20 — see contracts/NexusFlashReceiver.sol header).
+Any change to the contract's `initiate()` signature or `SwapStep` struct
+layout must be mirrored here or calldata will not decode on-chain.
+
+Architecture
+------------
+  1. A route describes a token cycle + per-hop Uniswap V3 fee tiers
+     (nexus_arb.bellman_ford.ArbRoute or nexus_arb.revenue.flash_arb_engine.ArbOpportunity)
+  2. FlashLoanExecutor encodes each hop as a SwapStep tuple
+  3. Calls NexusFlashReceiver.initiate(asset, amount, encodedSteps, minProfit)
   4. TransactionManager handles EIP-1559 fees, nonce, and confirmation
-  5. Profit flows back to the owner wallet on-chain
+  5. Profit remains on-chain in the contract; call withdraw() to sweep it
 
-NexusFlashReceiver SwapStep struct:
-  uint8   dexType      (0=UniV3, 1=Curve, 2=Balancer, 3=Camelot)
+NexusFlashReceiver.SwapStep struct (10 fields, in this exact order):
+  uint8   dex             (0=UniV3, 1=SushiV2, 2=Curve, 3=Balancer, 4=Camelot)
+  address router          swap router / vault / pool for this hop
   address tokenIn
   address tokenOut
-  uint256 amountIn     (0 = use full balance)
-  uint256 minAmountOut (slippage guard)
-  bytes   extraData    (DEX-specific ABI-encoded params)
+  uint256 amountOutMin    slippage guard
+  uint24  fee             Uniswap V3 fee tier (ignored by other DEXes)
+  bytes32 balancerPoolId  Balancer pool id (ignored by non-Balancer)
+  int128  curveI          Curve token-in index (ignored by non-Curve)
+  int128  curveJ          Curve token-out index (ignored by non-Curve)
+  uint256 deadline        Unix timestamp (0 = no deadline check)
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import time
 
 from web3 import Web3
 from eth_abi import encode as abi_encode
 
 log = logging.getLogger(__name__)
 
-# ── NexusFlashReceiver ABI (executeArbitrage entry point only) ────────────────
+# ── NexusFlashReceiver ABI ──────────────────────────────────────────────────────
+# Matches the compiled contract exactly: initiate() takes pre-encoded
+# SwapStep[] bytes (the contract re-wraps them with minProfit for the Aave
+# flash-loan params internally) — see contracts/NexusFlashReceiver.sol.
 _NEXUS_ABI = [
     {
-        "name": "executeArbitrage",
+        "name": "initiate",
         "type": "function",
         "stateMutability": "nonpayable",
         "inputs": [
-            {"name": "asset",  "type": "address"},
-            {"name": "amount", "type": "uint256"},
-            {
-                "name": "steps",
-                "type": "tuple[]",
-                "components": [
-                    {"name": "dexType",      "type": "uint8"},
-                    {"name": "tokenIn",      "type": "address"},
-                    {"name": "tokenOut",     "type": "address"},
-                    {"name": "amountIn",     "type": "uint256"},
-                    {"name": "minAmountOut", "type": "uint256"},
-                    {"name": "extraData",    "type": "bytes"},
-                ],
-            },
+            {"name": "asset",     "type": "address"},
+            {"name": "amount",    "type": "uint256"},
+            {"name": "steps",     "type": "bytes"},
+            {"name": "minProfit", "type": "uint256"},
         ],
         "outputs": [],
-    },
-    {
-        "name": "totalProfit",
-        "type": "function",
-        "stateMutability": "view",
-        "inputs": [],
-        "outputs": [{"name": "", "type": "uint256"}],
     },
     {
         "name": "paused",
@@ -70,52 +68,45 @@ _NEXUS_ABI = [
         "inputs": [],
         "outputs": [{"name": "", "type": "bool"}],
     },
+    {
+        "anonymous": False,
+        "name": "FlashExecuted",
+        "type": "event",
+        "inputs": [
+            {"indexed": True,  "name": "asset",    "type": "address"},
+            {"indexed": False, "name": "borrowed",  "type": "uint256"},
+            {"indexed": False, "name": "profit",    "type": "uint256"},
+            {"indexed": False, "name": "steps",     "type": "uint256"},
+        ],
+    },
 ]
 
-# DEX type constants — must match NexusFlashReceiver.sol
-DEX_UNISWAP_V3 = 0
-DEX_CURVE      = 1
-DEX_BALANCER   = 2
-DEX_CAMELOT_V3 = 3
+# Solidity struct signature for eth_abi encoding — must match SwapStep exactly.
+_SWAP_STEP_TUPLE_TYPE = (
+    "(uint8,address,address,address,uint256,uint24,bytes32,int128,int128,uint256)"
+)
 
-# Default DEX → type mapping
-_DEX_TYPE_MAP = {
-    "uniswap_v3":  DEX_UNISWAP_V3,
-    "uniswap":     DEX_UNISWAP_V3,
-    "sushiswap":   DEX_UNISWAP_V3,  # SushiSwap uses same V3 router interface
-    "curve":       DEX_CURVE,
-    "balancer":    DEX_BALANCER,
-    "balancer_v2": DEX_BALANCER,
-    "camelot_v3":  DEX_CAMELOT_V3,
-    "camelot":     DEX_CAMELOT_V3,
+# DEX type constants — MUST match contracts/NexusFlashReceiver.sol exactly.
+DEX_UNI_V3     = 0
+DEX_SUSHI_V2   = 1
+DEX_CURVE      = 2
+DEX_BALANCER   = 3
+DEX_CAMELOT    = 4
+
+# Uniswap V3 SwapRouter (original, deadline-based ABI) — identical deterministic
+# deployment address on Ethereum mainnet, Polygon, Optimism, Arbitrum, and public
+# testnets (verified: https://github.com/Uniswap/v3-periphery deploys.md).
+UNISWAP_V3_ROUTER = "0xE592427A0AEce92De3Edee1F18E0157C05861564"
+
+# Per-chain router overrides for DEX types beyond Uniswap V3. Only populate
+# entries here once the address has been independently verified — an
+# unverified guess is worse than an explicit error.
+_CHAIN_ROUTERS: dict[int, dict[int, str]] = {
+    1: {DEX_UNI_V3: UNISWAP_V3_ROUTER},
+    42161: {DEX_UNI_V3: UNISWAP_V3_ROUTER},
+    137: {DEX_UNI_V3: UNISWAP_V3_ROUTER},
+    11155111: {DEX_UNI_V3: UNISWAP_V3_ROUTER},
 }
-
-# Default Uniswap V3 fee tiers
-_DEX_DEFAULT_FEE = {
-    "uniswap_v3": 500,     # 0.05% — cheapest WETH/USDC pool
-    "sushiswap":  3000,    # 0.3%
-    "camelot_v3": 2500,    # 0.25% — Camelot default
-}
-
-# Known Balancer pool IDs for common pairs (mainnet)
-_BALANCER_POOL_IDS: dict[tuple[str, str], bytes] = {
-    # WETH/USDC 0.3% Balancer pool
-    ("WETH", "USDC"): bytes.fromhex(
-        "96646936b91d6b9d7d0c47c496afbf3d6ec7b6f8000200000000000000000019"
-    ),
-}
-
-
-def _encode_uniswap_extra(fee: int, router_override: str = "") -> bytes:
-    """Encode (uint24 fee, address routerOverride) for UniV3/Camelot steps."""
-    router_addr = Web3.to_checksum_address(router_override) if router_override else \
-        "0x0000000000000000000000000000000000000000"
-    return abi_encode(["uint24", "address"], [fee, router_addr])
-
-
-def _encode_balancer_extra(pool_id: bytes) -> bytes:
-    """Encode bytes32 poolId for Balancer steps."""
-    return abi_encode(["bytes32"], [pool_id])
 
 
 def _resolve_token_address(symbol: str) -> str:
@@ -142,48 +133,22 @@ def _resolve_token_address(symbol: str) -> str:
     raise ValueError(f"Unknown token symbol: {symbol!r}. Provide a 0x address instead.")
 
 
-class SwapStep:
-    """Python representation of the on-chain SwapStep struct."""
-
-    __slots__ = ("dex_type", "token_in", "token_out", "amount_in", "min_amount_out", "extra_data")
-
-    def __init__(
-        self,
-        dex_type: int,
-        token_in: str,
-        token_out: str,
-        amount_in: int,
-        min_amount_out: int,
-        extra_data: bytes,
-    ) -> None:
-        self.dex_type      = dex_type
-        self.token_in      = token_in
-        self.token_out     = token_out
-        self.amount_in     = amount_in
-        self.min_amount_out = min_amount_out
-        self.extra_data    = extra_data
-
-    def to_tuple(self) -> tuple:
-        return (
-            self.dex_type,
-            self.token_in,
-            self.token_out,
-            self.amount_in,
-            self.min_amount_out,
-            self.extra_data,
-        )
-
-
 class FlashLoanExecutor:
     """
-    Submits flash loan arbitrage transactions to NexusFlashReceiver.sol.
+    Submits flash-loan arbitrage transactions to NexusFlashReceiver.sol.
 
     Usage:
         executor = FlashLoanExecutor(w3, contract_address, tx_manager)
-        receipt  = executor.execute(opportunity, borrow_amount_eth)
+        receipt  = executor.execute_route(
+            addresses=opp.addresses,   # resolved token addresses, len = hops+1
+            fees=opp.fees,             # Uniswap V3 fee tier per hop
+            borrow_amount_wei=opp.borrow_amount,
+            min_profit_wei=0,
+            dry_run=DRY_RUN,
+        )
     """
 
-    # Minimum gas to reserve for the flash loan overhead (Aave callback + repay)
+    # Minimum gas to reserve for the flash-loan overhead (Aave callback + repay)
     BASE_GAS     = 250_000
     GAS_PER_STEP = 150_000   # Additional gas per swap step
 
@@ -196,115 +161,129 @@ class FlashLoanExecutor:
     ) -> None:
         self.w3               = w3
         self.contract_address = Web3.to_checksum_address(contract_address)
-        self.tx_manager       = tx_manager
-        self.slippage         = slippage
+        self.tx_manager        = tx_manager
+        self.slippage           = slippage
+        self.chain_id            = w3.eth.chain_id
         self.contract         = w3.eth.contract(
             address=self.contract_address,
             abi=_NEXUS_ABI,
         )
 
+    def _router_for(self, dex_type: int) -> str:
+        chain_routers = _CHAIN_ROUTERS.get(self.chain_id, {})
+        router = chain_routers.get(dex_type)
+        if not router:
+            raise ValueError(
+                f"No verified router address for DEX type {dex_type} on chain "
+                f"{self.chain_id}. Only Uniswap V3 (dex_type=0) is currently "
+                f"configured — add a verified address to _CHAIN_ROUTERS before "
+                f"using other DEX types."
+            )
+        return router
+
+    def _encode_steps(
+        self,
+        addresses: list,
+        fees: list,
+        borrow_wei: int,
+        min_hop_out_wei: int,
+    ) -> bytes:
+        """
+        Build the ABI-encoded SwapStep[] bytes for a token cycle.
+
+        Parameters
+        ----------
+        addresses : resolved token addresses along the cycle, length = hops + 1
+                    (e.g. [WETH, USDC, DAI, WETH] for a 3-hop cycle)
+        fees      : Uniswap V3 fee tier per hop, length = hops
+        borrow_wei: flash-borrowed amount of addresses[0] (informational —
+                    the contract uses its own balance, not this value)
+        min_hop_out_wei : minimum output of the FIRST hop (slippage guard on
+                    the flash-borrowed leg only; downstream hops use 0 since
+                    exact intermediate amounts are unknown until execution)
+        """
+        n_hops = len(addresses) - 1
+        if n_hops < 1:
+            raise ValueError("Route must have at least 1 hop")
+        if len(fees) != n_hops:
+            raise ValueError(f"fees length ({len(fees)}) must equal hop count ({n_hops})")
+
+        router = self._router_for(DEX_UNI_V3)
+        deadline = int(time.time()) + 300  # 5-minute execution window
+
+        steps = []
+        for i in range(n_hops):
+            token_in  = Web3.to_checksum_address(addresses[i])
+            token_out = Web3.to_checksum_address(addresses[i + 1])
+            min_out   = min_hop_out_wei if i == 0 else 0
+            steps.append((
+                DEX_UNI_V3,
+                Web3.to_checksum_address(router),
+                token_in,
+                token_out,
+                min_out,
+                int(fees[i]),
+                b"\x00" * 32,   # balancerPoolId (unused for UniV3)
+                0,              # curveI (unused for UniV3)
+                0,              # curveJ (unused for UniV3)
+                deadline,
+            ))
+
+        return abi_encode([f"{_SWAP_STEP_TUPLE_TYPE}[]"], [steps])
+
     # ── Public execute ────────────────────────────────────────────────────────
 
-    def execute(
+    def execute_route(
         self,
-        opportunity,
-        borrow_amount_eth: float,
-        eth_price_usd: float = 0.0,
-        dry_run: bool = False,
+        addresses: list,
+        fees: list,
+        borrow_amount_wei: int,
+        min_profit_wei: int = 0,
+        dry_run: bool = True,
     ):
         """
-        Convert an ArbitrageOpportunity (legacy) into an on-chain flash loan transaction.
+        Execute a flash-loan arbitrage cycle on NexusFlashReceiver.sol.
 
-        Args:
-            opportunity:       ArbitrageOpportunity from BellmanFord.detect() (legacy)
-            borrow_amount_eth: Amount of WETH to borrow (in ETH units)
-            eth_price_usd:     Current ETH price (informational only)
-            dry_run:           If True, build and log but do NOT broadcast
+        Parameters
+        ----------
+        addresses         : resolved token addresses, length = hops + 1
+        fees               : Uniswap V3 fee tier per hop, length = hops
+        borrow_amount_wei  : amount of addresses[0] to flash-borrow (wei)
+        min_profit_wei     : minimum net profit required, reverts on-chain
+                              if unmet (same decimals as addresses[0])
+        dry_run            : if True, build and log calldata but do NOT broadcast
 
-        Returns:
-            TxReceipt (or None if dry_run=True)
+        Returns
+        -------
+        TxReceipt from tx_manager.send_and_confirm(), or None if dry_run=True.
         """
-        # Validate opportunity structure before any on-chain work
-        if not opportunity.cycle or len(opportunity.cycle) < 3:
-            raise ValueError(
-                f"ArbitrageOpportunity must have cycle of length ≥3, "
-                f"got: {opportunity.cycle!r}"
-            )
-        if not opportunity.pools or len(opportunity.pools) != len(opportunity.cycle) - 1:
-            raise ValueError(
-                f"ArbitrageOpportunity pools count ({len(opportunity.pools)}) "
-                f"must equal cycle length - 1 ({len(opportunity.cycle) - 1})"
-            )
-
-        return self._execute_cycle(
-            cycle=opportunity.cycle,
-            cycle_edges=None,
-            pools=opportunity.pools,
-            borrow_amount_eth=borrow_amount_eth,
-            dry_run=dry_run,
-        )
-
-    def execute_from_result(
-        self,
-        result,
-        borrow_amount_eth: float,
-        dry_run: bool = False,
-    ):
-        """
-        Execute a flash loan from a BellmanFordArb ArbitrageResult.
-
-        Args:
-            result:            ArbitrageResult from BellmanFordArb.find_best_arbitrage()
-            borrow_amount_eth: Amount of WETH to borrow (in ETH units)
-            dry_run:           If True, build and log but do NOT broadcast
-
-        Returns:
-            TxReceipt (or None if dry_run=True or no cycle detected)
-        """
-        if not result.has_cycle or len(result.cycle) < 3:
-            log.info("[FlashLoanExecutor] No profitable cycle in ArbitrageResult — skipping")
-            return None
-
-        return self._execute_cycle(
-            cycle=result.cycle,
-            cycle_edges=result.cycle_edges,
-            pools=None,
-            borrow_amount_eth=borrow_amount_eth,
-            dry_run=dry_run,
-        )
-
-    def _execute_cycle(
-        self,
-        cycle: list,
-        cycle_edges,
-        pools,
-        borrow_amount_eth: float,
-        dry_run: bool,
-    ):
-        """Shared execution path for both execute() and execute_from_result()."""
-        # Check contract is not paused
         if self._is_paused():
             log.warning("[FlashLoanExecutor] Contract is paused — skipping")
             return None
 
-        borrow_wei   = self.w3.to_wei(borrow_amount_eth, "ether")
-        borrow_token = _resolve_token_address(cycle[0])
-        steps        = self._build_steps_from_cycle(cycle, cycle_edges, pools, borrow_wei)
-        gas_limit    = self.BASE_GAS + self.GAS_PER_STEP * len(steps)
+        borrow_token = addresses[0]
+        min_hop_out  = int(borrow_amount_wei * (1 - self.slippage))
+        steps_bytes  = self._encode_steps(addresses, fees, borrow_amount_wei, min_hop_out)
+        n_hops       = len(addresses) - 1
+        gas_limit    = self.BASE_GAS + self.GAS_PER_STEP * n_hops
 
         log.info(
-            f"[FlashLoanExecutor] cycle={cycle} "
-            f"borrow={borrow_amount_eth} ETH  steps={len(steps)}  gas={gas_limit:,}"
+            "[FlashLoanExecutor] route=%s borrow=%d wei hops=%d gas=%d minProfit=%d",
+            "→".join(a[:10] for a in addresses), borrow_amount_wei, n_hops, gas_limit, min_profit_wei,
         )
 
         if dry_run:
-            log.info("[FlashLoanExecutor] dry_run=True — not broadcasting")
+            log.info("[DRY_RUN] Would call initiate() — not broadcasting")
             return None
 
-        # ABI-encode the calldata and dispatch via TransactionManager
-        calldata = self.contract.encodeABI(
-            fn_name="executeArbitrage",
-            args=[borrow_token, borrow_wei, [s.to_tuple() for s in steps]],
+        calldata = self.contract.encode_abi(
+            "initiate",
+            args=[
+                Web3.to_checksum_address(borrow_token),
+                borrow_amount_wei,
+                steps_bytes,
+                min_profit_wei,
+            ],
         )
         tx = self.tx_manager.build_tx(
             to=self.contract_address,
@@ -314,143 +293,57 @@ class FlashLoanExecutor:
         )
         return self.tx_manager.send_and_confirm(tx)
 
-    # ── Step builder ──────────────────────────────────────────────────────────
+    # ── ArbitrageResult adapter ───────────────────────────────────────────────
+    # Legacy entry point for callers using nexus_arb.algorithms.bellman_ford's
+    # BellmanFordArb.find_best_arbitrage() (trade.py --flash, flashloan_terminal.py).
 
-    def _build_steps_from_cycle(
+    DEFAULT_FEE_TIER = 500  # 0.05% — used when per-hop fee data isn't available
+
+    def execute_from_result(
         self,
-        cycle: list,
-        cycle_edges,        # list of (from, to, rate) tuples from BellmanFordArb, or None
-        pools,              # legacy PoolPrice list, or None
-        borrow_wei: int,
-    ) -> list[SwapStep]:
+        result,
+        borrow_amount_eth: float,
+        dry_run: bool = True,
+        min_profit_wei: int = 0,
+    ):
         """
-        Convert a token cycle into a list of SwapStep objects.
+        Execute a flash loan from a BellmanFordArb ArbitrageResult
+        (nexus_arb.algorithms.bellman_ford.ArbitrageResult).
 
-        Supports two input formats:
-          1. cycle_edges from BellmanFordArb (from, to, rate) — new API
-          2. pools list of PoolPrice objects — legacy API
+        `result.cycle` is a list of token SYMBOLS; `result.cycle_edges` gives
+        (from, to, rate) tuples but no per-hop fee-tier data, so each hop uses
+        DEFAULT_FEE_TIER. This is a real Uniswap V3 fee tier (0.05%, the most
+        liquid tier for major pairs) — not a placeholder value — but it is a
+        simplification when the true tier differs: the contract's on-chain
+        profit floor (`minProfit`) causes a revert rather than a loss if the
+        assumed tier is wrong for a given pool.
+
+        Args:
+            result:            ArbitrageResult from BellmanFordArb.find_best_arbitrage()
+            borrow_amount_eth: Amount of the cycle's first token to borrow (in ether units)
+            dry_run:           If True, build and log but do NOT broadcast
+            min_profit_wei:    On-chain minimum profit floor (same decimals as
+                                the borrowed token) — reverts on-chain if unmet
+
+        Returns:
+            TxReceipt (or None if dry_run=True or no cycle detected)
         """
-        steps: list[SwapStep] = []
-        hops  = list(zip(cycle[:-1], cycle[1:]))
+        if not getattr(result, "has_cycle", False) or len(result.cycle) < 3:
+            log.info("[FlashLoanExecutor] No profitable cycle in ArbitrageResult — skipping")
+            return None
 
-        for i, (token_in_sym, token_out_sym) in enumerate(hops):
-            token_in  = _resolve_token_address(token_in_sym)
-            token_out = _resolve_token_address(token_out_sym)
+        addresses = [_resolve_token_address(sym) for sym in result.cycle]
+        n_hops    = len(addresses) - 1
+        fees      = [self.DEFAULT_FEE_TIER] * n_hops
+        borrow_wei = self.w3.to_wei(borrow_amount_eth, "ether")
 
-            if pools is not None:
-                # Legacy path: use PoolPrice info
-                pool     = pools[i]
-                dex_type = _DEX_TYPE_MAP.get(pool.dex.lower(), DEX_UNISWAP_V3)
-                rate     = getattr(pool, "price_after_fee", 1.0)
-                extra    = self._build_extra_data_from_pool(dex_type, pool, token_in_sym, token_out_sym)
-            elif cycle_edges is not None and i < len(cycle_edges):
-                # New path: use cycle_edges (from, to, rate) from BellmanFordArb
-                _, _, rate = cycle_edges[i]
-                dex_type = DEX_UNISWAP_V3  # default DEX; no DEX metadata in new format
-                extra    = _encode_uniswap_extra(_DEX_DEFAULT_FEE.get("uniswap_v3", 500))
-            else:
-                rate     = 1.0
-                dex_type = DEX_UNISWAP_V3
-                extra    = _encode_uniswap_extra(500)
-
-            min_out = int(borrow_wei * rate * (1 - self.slippage)) if i == 0 else 0
-
-            steps.append(SwapStep(
-                dex_type=dex_type,
-                token_in=token_in,
-                token_out=token_out,
-                amount_in=0,         # 0 = use full contract balance (chained swaps)
-                min_amount_out=min_out,
-                extra_data=extra,
-            ))
-
-        return steps
-
-    def _build_steps(self, opportunity, borrow_wei: int) -> list[SwapStep]:
-        """Legacy step builder for ArbitrageOpportunity objects."""
-        return self._build_steps_from_cycle(
-            cycle=opportunity.cycle,
-            cycle_edges=None,
-            pools=opportunity.pools,
-            borrow_wei=borrow_wei,
+        return self.execute_route(
+            addresses=addresses,
+            fees=fees,
+            borrow_amount_wei=borrow_wei,
+            min_profit_wei=min_profit_wei,
+            dry_run=dry_run,
         )
-
-    def _build_extra_data_from_pool(
-        self,
-        dex_type: int,
-        pool,
-        token_in_sym: str,
-        token_out_sym: str,
-    ) -> bytes:
-        """Build DEX-specific ABI-encoded extra data for a swap step."""
-        return self._build_extra_data(dex_type, pool, token_in_sym, token_out_sym)
-
-    def _build_extra_data(
-        self,
-        dex_type: int,
-        pool,
-        token_in_sym: str,
-        token_out_sym: str,
-    ) -> bytes:
-        """Build DEX-specific ABI-encoded extra data for a swap step."""
-        if dex_type in (DEX_UNISWAP_V3, DEX_CAMELOT_V3):
-            fee = _DEX_DEFAULT_FEE.get(pool.dex.lower(), 500)
-            return _encode_uniswap_extra(fee)
-
-        if dex_type == DEX_BALANCER:
-            pool_id_key = (token_in_sym, token_out_sym)
-            pool_id     = _BALANCER_POOL_IDS.get(
-                pool_id_key,
-                # Default: zero pool ID (caller must set correct ID)
-                b"\x00" * 32,
-            )
-            return _encode_balancer_extra(pool_id)
-
-        if dex_type == DEX_CURVE:
-            # Curve Router extra data is complex (route + swap_params + pools)
-            # For now return empty bytes — the contract handles Curve router calls
-            # in a separate integration path
-            return b""
-
-        return b""
-
-    # ── Validation ───────────────────────────────────────────────────────────
-
-    def _validate_opportunity(self, opportunity) -> None:
-        """
-        Validate an ArbitrageOpportunity or ArbitrageResult before execution.
-
-        Raises ValueError for:
-          - cycle shorter than 3 tokens
-          - pools count != cycle length - 1 (legacy ArbitrageOpportunity only)
-        """
-        cycle = getattr(opportunity, "cycle", None) or []
-        if len(cycle) < 3:
-            raise ValueError(
-                f"Opportunity cycle must have ≥3 tokens, got: {cycle!r}"
-            )
-        # Legacy ArbitrageOpportunity has a pools attribute
-        pools = getattr(opportunity, "pools", None)
-        if pools is not None and len(pools) != len(cycle) - 1:
-            raise ValueError(
-                f"Opportunity pools count ({len(pools)}) must equal "
-                f"cycle length - 1 ({len(cycle) - 1})"
-            )
-
-    def validate_opportunity(self, opportunity) -> tuple:
-        """
-        Non-raising validation — suitable for pre-flight checks.
-
-        Returns
-        -------
-        (True, "ok")              if all checks pass
-        (False, <reason string>)  if any check fails
-        """
-        try:
-            self._validate_opportunity(opportunity)
-            return True, "ok"
-        except ValueError as exc:
-            return False, str(exc)
 
     # ── Status helpers ────────────────────────────────────────────────────────
 
@@ -460,13 +353,19 @@ class FlashLoanExecutor:
         except Exception:
             return False
 
-    def total_profit_eth(self) -> float:
-        """Read accumulated on-chain profit from the contract."""
+    def total_profit_wei(self, from_block: int = 0, to_block: str = "latest") -> int:
+        """
+        Sum profit from on-chain FlashExecuted events. The contract does not
+        track a cumulative total in storage, so this queries event logs
+        directly — the only source of truth for realised profit.
+        """
         try:
-            wei = self.contract.functions.totalProfit().call()
-            return wei / 1e18
-        except Exception:
-            return 0.0
+            event = self.contract.events.FlashExecuted()
+            logs = event.get_logs(from_block=from_block, to_block=to_block)
+            return sum(int(l["args"]["profit"]) for l in logs)
+        except Exception as exc:
+            log.error("total_profit_wei query failed: %s", exc)
+            return 0
 
     @classmethod
     def from_env(cls, w3: Web3, tx_manager, slippage: float = 0.005):
