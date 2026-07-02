@@ -160,27 +160,48 @@ for k,v in checks.items():
         13|liquidation|liq)
             info "Starting Aave V3 liquidation scanner (DRY_RUN=${DRY}) …"
             "$PYTHON" - <<'PY'
-import asyncio, os
+import asyncio, os, sys
 from dotenv import load_dotenv
 load_dotenv()
 from web3 import Web3
 from nexus_arb.revenue.liquidation_scanner import LiquidationScanner
 
-rpc = os.getenv("RPC_URL") or exit("RPC_URL not set in .env")
+rpc = os.getenv("RPC_URL") or sys.exit("RPC_URL not set in .env")
 w3  = Web3(Web3.HTTPProvider(rpc))
-eth_price = float(os.getenv("FALLBACK_ETH_PRICE", "2000"))
-executor  = os.getenv("LIQUIDATION_EXECUTOR_ADDRESS", "")
-dry_run   = os.getenv("DRY_RUN", "true").lower() != "false"
-min_profit = float(os.getenv("MIN_PROFIT_USD", "5"))
+eth_price  = float(os.getenv("FALLBACK_ETH_PRICE", "2000"))
+executor   = os.getenv("LIQUIDATION_EXECUTOR_ADDRESS", "")
+dry_run    = os.getenv("DRY_RUN", "true").lower() != "false"
+min_profit = float(os.getenv("LIQUIDATION_MIN_PROFIT_USD", os.getenv("MIN_PROFIT_USD", "5")))
+
+# Candidate borrower addresses: this scanner reads REAL on-chain health
+# factors and positions for whatever addresses you supply — it does not
+# discover them itself. Populate via a comma-separated env var sourced
+# from an Aave subgraph query or event index.
+raw_candidates = os.getenv("LIQUIDATION_CANDIDATE_ACCOUNTS", "")
+candidates = [a.strip() for a in raw_candidates.split(",") if a.strip()]
+if not candidates:
+    print("[liquidation] WARNING: LIQUIDATION_CANDIDATE_ACCOUNTS is empty — "
+          "nothing to scan. Set it to a comma-separated list of borrower "
+          "addresses (e.g. from an Aave subgraph query).", file=sys.stderr)
+
+tx_manager = None
+if not dry_run:
+    from engine.mainnet.alchemy_client import AlchemyClient
+    from engine.mainnet.transaction_manager import TransactionManager
+    private_key = os.getenv("PRIVATE_KEY") or sys.exit("PRIVATE_KEY required for live liquidation")
+    if not executor:
+        sys.exit("LIQUIDATION_EXECUTOR_ADDRESS required for live liquidation — deploy contracts/LiquidationExecutor.sol first")
+    client = AlchemyClient(rpc)
+    tx_manager = TransactionManager(client=client, private_key=private_key,
+                                     chain_id=int(os.getenv("CHAIN_ID", "1")))
 
 scanner = LiquidationScanner(w3, executor_addr=executor or None, eth_price_usd=eth_price)
-
-candidates = []  # replace with actual addresses from your event index or The Graph
-print(f"[liquidation] dry_run={dry_run} chain={scanner.chain_id} min_profit=${min_profit}")
+print(f"[liquidation] dry_run={dry_run} chain={scanner.chain_id} "
+      f"candidates={len(candidates)} min_profit=${min_profit}")
 asyncio.run(scanner.run_loop(
     candidate_accounts=candidates,
-    tx_manager=None,
-    scan_interval=int(os.getenv("SCAN_INTERVAL", "12")),
+    tx_manager=tx_manager,
+    scan_interval=int(os.getenv("LIQUIDATION_SCAN_INTERVAL", "12")),
     min_profit_usd=min_profit,
     dry_run=dry_run,
 ))
@@ -189,19 +210,45 @@ PY
         14|nexus-arb|flash-arb)
             info "Starting Nexus flash arb engine (DRY_RUN=${DRY}) …"
             "$PYTHON" - <<'PY'
-import asyncio, os
+import asyncio, os, sys
 from dotenv import load_dotenv
 load_dotenv()
 from web3 import Web3
 from nexus_arb.revenue.flash_arb_engine import FlashArbEngine
+from nexus_arb.flash_loan_executor import FlashLoanExecutor
 
-rpc = os.getenv("RPC_URL") or exit("RPC_URL not set in .env")
+rpc = os.getenv("RPC_URL") or sys.exit("RPC_URL not set in .env")
 w3  = Web3(Web3.HTTPProvider(rpc))
-dry_run = os.getenv("DRY_RUN", "true").lower() != "false"
+dry_run    = os.getenv("DRY_RUN", "true").lower() != "false"
+eth_price  = float(os.getenv("FALLBACK_ETH_PRICE", "2000"))
+loan_eth   = float(os.getenv("FLASH_LOAN_AMOUNT_ETH", "0.01"))
+min_profit = float(os.getenv("ARB_MIN_PROFIT_USD", "2.0"))
+scan_interval = int(os.getenv("ARB_SCAN_INTERVAL", "3"))
 
-engine = FlashArbEngine(w3, dry_run=dry_run)
-print(f"[flash-arb] dry_run={dry_run} chain={engine.chain_id}")
-asyncio.run(engine.run())
+tx_manager = None
+flash_executor = None
+receiver = os.getenv("FLASH_RECEIVER_ADDRESS", "")
+if not dry_run:
+    from engine.mainnet.alchemy_client import AlchemyClient
+    from engine.mainnet.transaction_manager import TransactionManager
+    private_key = os.getenv("PRIVATE_KEY") or sys.exit("PRIVATE_KEY required for live arb")
+    if not receiver:
+        sys.exit("FLASH_RECEIVER_ADDRESS required for live arb — deploy contracts/NexusFlashReceiver.sol first")
+    client = AlchemyClient(rpc)
+    tx_manager = TransactionManager(client=client, private_key=private_key,
+                                     chain_id=int(os.getenv("CHAIN_ID", "1")))
+    flash_executor = FlashLoanExecutor(w3, receiver, tx_manager)
+elif receiver:
+    # dry-run can still build an executor for calldata preview, no tx_manager needed
+    flash_executor = FlashLoanExecutor(w3, receiver, None)
+
+engine = FlashArbEngine(
+    w3, tx_manager, flash_executor,
+    eth_price_usd=eth_price, loan_amount_eth=loan_eth,
+    min_profit_usd=min_profit, scan_interval=scan_interval,
+)
+print(f"[flash-arb] dry_run={dry_run} chain={engine.chain_id} loan={loan_eth} ETH min_profit=${min_profit}")
+asyncio.run(engine.run(dry_run=dry_run))
 PY
             ;;
         q|quit|exit)
