@@ -67,3 +67,5 @@ htmlcov/
 # MyPy
 .mypy_cache/
 data/
+*.db.bak.*
+reports/

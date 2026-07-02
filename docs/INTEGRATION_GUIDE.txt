@@ -1,3 +1,267 @@
+AUREON REVENUE SYSTEM — INTEGRATION GUIDE
+For: flipflowglobal DeFi projects (D.L, Aureon, FlipFlow, aureon_core,
+     jdl-production-core, dl3, JDLtrade)
+Date: 2026
+
+OVERVIEW
+--------
+This guide explains how to integrate the revenue tracking and RPC monitoring
+system into any flipflowglobal DeFi bot. The system requires no trading
+capital — it records revenue from flash-loan arbitrage and Aave V3
+liquidations, which only require gas ETH.
+
+STEP 1: DEPLOY THE SYSTEM
+--------------------------
+Run the universal deployment script from your project root:
+
+    bash scripts/deploy_termux.sh
+
+This will:
+  - Create directories: revenue_system/, database/, data/, docs/, reports/
+  - Initialise SQLite3 database at data/revenue.db
+  - Install missing Python packages (httpx, web3, python-dotenv)
+  - Create quick-launch scripts in scripts/
+  - Run a smoke test
+
+For a verification check without making changes:
+
+    bash scripts/deploy_termux.sh --check
+
+To wipe and recreate the database (backup is saved first):
+
+    bash scripts/deploy_termux.sh --reset-db
+
+
+STEP 2: RECORD FLASH-ARBITRAGE TRADES
+---------------------------------------
+Add this import at the top of your bot's trade execution file:
+
+    from revenue_system.revenue_recording import record_flash_arbitrage
+
+Call it immediately after a successful flash-loan transaction:
+
+    record_flash_arbitrage('.', {
+        'project':          'YOUR_PROJECT_NAME',
+        'chain':            'arbitrum',       # ethereum | arbitrum | optimism |
+                                               # base | polygon | bsc
+        'asset_borrowed':   'USDC',
+        'amount_borrowed':  1000.0,            # in USD
+        'fee_paid':         0.50,              # Aave flash fee (0.05%)
+        'gross_profit':     8.50,              # profit before fees/gas
+        'gas_cost':         0.25,              # gas in USD
+        # net_profit is computed automatically: gross - fee - gas
+        'tx_hash':          receipt.transactionHash.hex(),
+        'contract_address': FLASH_CONTRACT_ADDRESS,
+        'initiator':        WALLET_ADDRESS,
+        'block_number':     receipt.blockNumber,
+        'status':           'success',         # success | reverted | dry_run
+    })
+
+The function is fire-and-forget: it returns the row ID or None on failure.
+It never raises exceptions that would interrupt your trading loop.
+
+For dry-run / paper trading, pass status='dry_run'. These rows are recorded
+but excluded from revenue totals.
+
+
+STEP 3: RECORD WITHDRAWALS
+---------------------------
+When you sweep profits to your wallet:
+
+    from revenue_system.revenue_recording import record_withdrawal
+
+    record_withdrawal('.', {
+        'chain':        'arbitrum',
+        'asset':        'USDC',
+        'amount':       500.0,
+        'amount_usd':   500.0,
+        'to_address':   WALLET_ADDRESS,
+        'from_address': CONTRACT_ADDRESS,
+        'tx_hash':      receipt.transactionHash.hex(),
+        'block_number': receipt.blockNumber,
+        'status':       'confirmed',
+    })
+
+
+STEP 4: START THE RPC HEALTH MONITOR
+--------------------------------------
+Run as a background process alongside your bot:
+
+    # Foreground (Ctrl+C to stop)
+    python revenue_system/chain_monitor_fixed.py
+
+    # Daemon mode (SIGTERM to stop)
+    python revenue_system/chain_monitor_fixed.py --daemon
+
+    # Via the launch script
+    bash scripts/run_monitor.sh
+
+    # Single scan then exit
+    python revenue_system/chain_monitor_fixed.py --once
+
+The monitor checks all 6 chains every 30 seconds (configurable) and
+records latency, block number, and status to chain_health table.
+
+Status codes:
+  ok          latency < 500ms, clean response
+  slow        latency >= 500ms but response valid
+  error       RPC returned an error response
+  timeout     No response within timeout window
+
+All exceptions are caught and logged — the monitor never crashes silently.
+
+
+STEP 5: RUN RECONCILIATION
+----------------------------
+Verify on-chain balances match what the database recorded:
+
+    # Via script (reads WALLET_ADDRESS from .env)
+    bash scripts/run_reconciliation.sh
+
+    # Specific chain only
+    bash scripts/run_reconciliation.sh --chain arbitrum
+
+    # Python directly
+    python revenue_system/revenue_reconciliation.py --wallet 0xYOUR_ADDRESS
+
+Reports are written to ./reports/ in JSON and TXT format.
+
+Reconciliation checks: ETH/MATIC/BNB native balance, USDC, WETH
+on all 6 chains simultaneously.
+
+Status codes in reports:
+  ok             On-chain matches database
+  discrepancy    Mismatch detected
+  stuck          Funds on-chain not recorded in DB (investigate!)
+  error          Could not fetch on-chain data
+
+
+STEP 6: VIEW REVENUE STATS
+---------------------------
+Quick terminal stats:
+
+    bash scripts/revenue_stats.sh
+
+Direct SQLite queries:
+
+    # Today's revenue by chain
+    sqlite3 data/revenue.db \
+      "SELECT chain, COUNT(*), ROUND(SUM(gross_profit-fee_paid-gas_cost),4) net
+       FROM flash_trades
+       WHERE date(created_at)=date('now') AND status='success'
+       GROUP BY chain;"
+
+    # All-time net profit
+    sqlite3 data/revenue.db \
+      "SELECT chain, project, ROUND(SUM(total_net),4) FROM revenue_summary
+       GROUP BY chain, project;"
+
+    # Latest RPC health
+    sqlite3 data/revenue.db "SELECT * FROM v_chain_health_latest;"
+
+    # Last 10 trades
+    sqlite3 data/revenue.db \
+      "SELECT created_at, chain, asset_borrowed, amount_borrowed,
+              net_profit, status FROM flash_trades ORDER BY id DESC LIMIT 10;"
+
+
+STEP 7: INTEGRATION WITH EXISTING BOT ENTRY POINTS
+----------------------------------------------------
+In trade.py (or your main bot file):
+
+    import os
+    from dotenv import load_dotenv
+    load_dotenv()
+
+    DRY_RUN = os.getenv('DRY_RUN', 'true').lower() != 'false'
+
+    # After executing a flash-loan trade:
+    from revenue_system.revenue_recording import record_flash_arbitrage
+
+    def on_trade_complete(receipt, opp, gas_usd):
+        status = 'dry_run' if DRY_RUN else ('success' if receipt.status==1 else 'reverted')
+        record_flash_arbitrage('.', {
+            'project':        os.getenv('PROJECT_NAME', 'DL'),
+            'chain':          opp.chain,
+            'asset_borrowed': opp.asset,
+            'amount_borrowed': opp.amount_usd,
+            'fee_paid':       opp.amount_usd * 0.0005,  # 0.05% Aave fee
+            'gross_profit':   opp.est_profit_usd,
+            'gas_cost':       gas_usd,
+            'tx_hash':        receipt.transactionHash.hex() if not DRY_RUN else None,
+            'status':         status,
+        })
+
+
+ENVIRONMENT VARIABLES
+----------------------
+Add to your .env file (all optional — defaults provided):
+
+    # Per-chain RPC overrides (falls back to public endpoints)
+    ETH_RPC_URL=https://eth-mainnet.g.alchemy.com/v2/YOUR_KEY
+    ARB_RPC_URL=https://arb-mainnet.g.alchemy.com/v2/YOUR_KEY
+    OP_RPC_URL=https://opt-mainnet.g.alchemy.com/v2/YOUR_KEY
+    BASE_RPC_URL=https://base-mainnet.g.alchemy.com/v2/YOUR_KEY
+    POLYGON_RPC_URL=https://polygon-mainnet.g.alchemy.com/v2/YOUR_KEY
+    BSC_RPC_URL=https://bsc-dataseed.binance.org/
+
+    # Revenue system settings
+    PROJECT_NAME=AUREON              # recorded in flash_trades.project
+    FALLBACK_ETH_PRICE=2000.0        # USD price for gas cost calculation
+
+
+GITIGNORE ADDITIONS
+--------------------
+The deploy script adds these automatically. Add manually if needed:
+
+    data/
+    *.db
+    *.db.bak.*
+    logs/
+    *.log
+    reports/
+
+
+REQUIREMENTS
+------------
+The deploy script installs these automatically:
+
+    web3>=6.0.0
+    httpx>=0.24.0
+    requests>=2.28.0
+    aiosqlite>=0.19.0
+    python-dotenv>=1.0.0
+
+All packages build cleanly on ARM64 Termux.
+
+
+TROUBLESHOOTING
+---------------
+Problem:  sqlite3: command not found
+Solution: pkg install sqlite
+
+Problem:  ModuleNotFoundError: No module named 'revenue_system'
+Solution: Run from your project root, or add to sys.path:
+          import sys; sys.path.insert(0, '/path/to/project')
+
+Problem:  web3 import fails
+Solution: pip install web3>=6.0.0 (takes ~5 min on ARM64)
+
+Problem:  Chain monitor shows all chains as "error"
+Solution: Check RPC_URL in .env; public endpoints may rate-limit.
+          Use Alchemy/Infura keys for production.
+
+Problem:  Reconciliation finds "stuck" funds
+Solution: The wallet holds on-chain funds not recorded in the DB.
+          This is normal on first run before recording starts.
+          Record these manually or accept as pre-system baseline.
+
+Problem:  Database not found
+Solution: Run bash scripts/deploy_termux.sh to create it.
+          Or: python -c "from revenue_system.revenue_recording import find_database; find_database('.')"
+
+
+END OF INTEGRATION GUIDE
 ════════════════════════════════════════════════════════════════════════════
   REVENUE SYSTEM INTEGRATION GUIDE
   For: D.L, Aureon, FlipFlow, NEXUS-ARB on Termux/Ubuntu
