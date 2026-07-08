@@ -182,6 +182,15 @@ class FlashLoanTerminal:
         if not rpc or not pk or not receiver:
             return
 
+        from config import is_placeholder_key
+        if is_placeholder_key(pk):
+            print(
+                f"  {_c('[!]', _YELLOW)} PRIVATE_KEY is a publicly-known test key "
+                "(Hardhat/Anvil default or all-zero/all-f placeholder) — refusing "
+                "to initialise the live executor. Run setup_wallet.py for a real wallet."
+            )
+            return
+
         try:
             from engine.mainnet.alchemy_client import AlchemyClient
             from engine.mainnet.transaction_manager import TransactionManager

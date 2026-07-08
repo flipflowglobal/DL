@@ -130,6 +130,15 @@ def run(live: bool = False, flash: bool = False) -> None:
         if not private_key:
             print("  ERROR: PRIVATE_KEY not set — run setup_wallet.py first")
             sys.exit(1)
+        from config import is_placeholder_key
+        if is_placeholder_key(private_key):
+            print(
+                "  ERROR: PRIVATE_KEY is a publicly-known test key "
+                "(Hardhat/Anvil default or all-zero/all-f placeholder). "
+                "Anything sent to this wallet is instantly stealable. "
+                "Run setup_wallet.py to generate a real wallet."
+            )
+            sys.exit(1)
         wallet = WalletConfig(private_key, rpc_url)
         print(f"  [LIVE] Wallet connected: {wallet.address}")
 

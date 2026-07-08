@@ -16,6 +16,23 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# Private keys that are publicly known (Hardhat/Anvil/Ganache default test
+# accounts, or an all-zero/all-f placeholder). Using one of these on mainnet
+# means anything sent to the wallet is instantly drainable by anyone —
+# treat it exactly like an unset key.
+_KNOWN_TEST_PRIVATE_KEYS = {
+    "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",  # Hardhat #0
+    "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",  # Hardhat #1
+    "0000000000000000000000000000000000000000000000000000000000000001",
+    "0" * 64,
+    "f" * 64,
+}
+
+
+def is_placeholder_key(key: str) -> bool:
+    normalized = key.strip().lower().removeprefix("0x")
+    return normalized in _KNOWN_TEST_PRIVATE_KEYS
+
 
 class _Config:
     # ── Ethereum / blockchain ─────────────────────────────────────────────────
@@ -102,6 +119,13 @@ class _Config:
                 f"Live trading requires these .env variables: {', '.join(missing)}\n"
                 "Run `python setup_wallet.py` to create a wallet and patch .env.\n"
                 "Get a free Alchemy API key at https://www.alchemy.com"
+            )
+        if self.PRIVATE_KEY and is_placeholder_key(self.PRIVATE_KEY):
+            raise ValueError(
+                "PRIVATE_KEY is a publicly-known test key (Hardhat/Anvil default "
+                "or an all-zero/all-f placeholder). Anything sent to this wallet "
+                "is instantly stealable. Run `python setup_wallet.py` to generate "
+                "a real wallet before enabling live trading."
             )
 
     def validate_deploy(self) -> None:
