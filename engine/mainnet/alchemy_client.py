@@ -48,9 +48,11 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 from web3 import Web3
+
+from engine.mainnet.rpc_retry import TRANSIENT_RPC_ERRORS, rpc_retry
 
 logger = logging.getLogger("aureon.alchemy_client")
 
@@ -73,6 +75,12 @@ _ALCHEMY_RE = re.compile(
 )
 
 
+def _env_fallback_urls() -> List[str]:
+    """RPC_FALLBACK_URLS from the environment: comma-separated, in priority order."""
+    raw = os.getenv("RPC_FALLBACK_URLS", "")
+    return [u.strip() for u in raw.split(",") if u.strip()]
+
+
 class AlchemyClient:
     """
     Web3 instance with Alchemy-specific enhancements.
@@ -89,7 +97,12 @@ class AlchemyClient:
     >>> print(f"baseFee={base/1e9:.1f} gwei  tip={priority/1e9:.1f} gwei")
     """
 
-    def __init__(self, rpc_url: str, timeout: int = DEFAULT_TIMEOUT) -> None:
+    def __init__(
+        self,
+        rpc_url: str,
+        timeout: int = DEFAULT_TIMEOUT,
+        fallback_urls: Optional[List[str]] = None,
+    ) -> None:
         if not rpc_url:
             raise ValueError(
                 "RPC_URL is required. Get a free key at https://www.alchemy.com"
@@ -99,23 +112,73 @@ class AlchemyClient:
                 f"RPC_URL must start with http:// or https://. Got: {rpc_url!r}"
             )
 
-        self._rpc_url = rpc_url
         self._timeout = timeout
-        self._is_alchemy = bool(_ALCHEMY_RE.match(rpc_url))
 
+        # Build the ordered failover list: primary URL first, then any
+        # explicitly-passed fallbacks, then RPC_FALLBACK_URLS from the
+        # environment (comma-separated). Duplicates are dropped.
+        extra = list(fallback_urls) if fallback_urls is not None else _env_fallback_urls()
+        seen = {rpc_url}
+        self._urls: List[str] = [rpc_url]
+        for url in extra:
+            if url and url not in seen:
+                self._urls.append(url)
+                seen.add(url)
+
+        self._url_index = 0
+        self._connect_current()
+
+        # Verify connectivity at construction time, trying every configured
+        # fallback URL before giving up.
+        for _ in range(len(self._urls)):
+            if self._w3.is_connected():
+                break
+            self._rotate_rpc()
+        else:
+            raise ConnectionError(
+                f"Cannot connect to any configured Ethereum RPC endpoint: {self._urls}. "
+                "Check RPC_URL / RPC_FALLBACK_URLS and network connectivity."
+            )
+
+    # ── connection / failover ─────────────────────────────────────────────────
+
+    def _connect_current(self) -> None:
+        """(Re)build self._w3 for self._urls[self._url_index]."""
+        url = self._urls[self._url_index]
+        self._rpc_url = url
+        self._is_alchemy = bool(_ALCHEMY_RE.match(url))
         self._w3 = Web3(
             Web3.HTTPProvider(
-                rpc_url,
-                request_kwargs={"timeout": timeout},
+                url,
+                request_kwargs={"timeout": self._timeout},
             )
         )
 
-        # Verify connectivity at construction time
-        if not self._w3.is_connected():
-            raise ConnectionError(
-                f"Cannot connect to Ethereum node at {rpc_url!r}. "
-                "Check your RPC_URL and network connectivity."
-            )
+    def _rotate_rpc(self) -> None:
+        """Advance to the next configured RPC URL and reconnect."""
+        if len(self._urls) <= 1:
+            return
+        self._url_index = (self._url_index + 1) % len(self._urls)
+        logger.warning("Failing over to RPC endpoint: %s", self._urls[self._url_index])
+        self._connect_current()
+
+    def _call_with_failover(self, fn):
+        """
+        Run ``fn()`` with per-endpoint retry (exponential backoff); on
+        exhausting retries against the current endpoint, rotate to the next
+        configured RPC URL and try again. Raises the last transient error if
+        every endpoint fails.
+        """
+        last_exc: Optional[Exception] = None
+        for _ in range(len(self._urls)):
+            try:
+                return rpc_retry()(fn)()
+            except TRANSIENT_RPC_ERRORS as exc:
+                last_exc = exc
+                self._rotate_rpc()
+        raise ConnectionError(
+            f"All RPC endpoints exhausted ({len(self._urls)} tried): {self._urls}"
+        ) from last_exc
 
     # ── public properties ─────────────────────────────────────────────────────
 
@@ -189,13 +252,15 @@ class AlchemyClient:
             )
 
     def _get_base_fee(self) -> int:
-        """Return baseFeePerGas from the pending block header."""
-        block = self._w3.eth.get_block("pending")
-        base  = block.get("baseFeePerGas")
-        if base is None:
-            # Pre-London block or chain without EIP-1559
-            raise ValueError("baseFeePerGas not present — chain may not support EIP-1559")
-        return int(base)
+        """Return baseFeePerGas from the pending block header (retried, with RPC failover)."""
+        def _fetch() -> int:
+            block = self._w3.eth.get_block("pending")
+            base  = block.get("baseFeePerGas")
+            if base is None:
+                # Pre-London block or chain without EIP-1559 — not transient, don't retry.
+                raise ValueError("baseFeePerGas not present — chain may not support EIP-1559")
+            return int(base)
+        return self._call_with_failover(_fetch)
 
     def _get_priority_fee(self) -> int:
         """
@@ -208,8 +273,7 @@ class AlchemyClient:
         """
         try:
             # web3.py >= 6 exposes this as w3.eth.max_priority_fee
-            fee = self._w3.eth.max_priority_fee
-            return int(fee)
+            return self._call_with_failover(lambda: int(self._w3.eth.max_priority_fee))
         except Exception as exc:
             logger.debug("max_priority_fee RPC failed, using default: %s", exc)
             return int(Web3.to_wei(DEFAULT_PRIORITY_FEE_GWEI, "gwei"))
@@ -217,8 +281,9 @@ class AlchemyClient:
     # ── Account / balance helpers ─────────────────────────────────────────────
 
     def get_eth_balance(self, address: str) -> float:
-        """Return ETH balance in ether (float)."""
-        wei = self._w3.eth.get_balance(Web3.to_checksum_address(address))
+        """Return ETH balance in ether (float), retried with RPC failover."""
+        checksummed = Web3.to_checksum_address(address)
+        wei = self._call_with_failover(lambda: self._w3.eth.get_balance(checksummed))
         return float(self._w3.from_wei(wei, "ether"))
 
     def get_nonce(self, address: str, pending: bool = True) -> int:
@@ -227,14 +292,19 @@ class AlchemyClient:
 
         Uses ``"pending"`` state to account for queued (not yet mined) txs,
         preventing nonce collisions when sending multiple transactions quickly.
+
+        Retried with RPC failover; unlike fee/gas estimation there is no safe
+        fallback value for a nonce, so a total failure raises rather than
+        guessing (a wrong nonce risks a stuck or double-submitted tx).
         """
         state = "pending" if pending else "latest"
-        return self._w3.eth.get_transaction_count(
-            Web3.to_checksum_address(address), state
+        checksummed = Web3.to_checksum_address(address)
+        return self._call_with_failover(
+            lambda: self._w3.eth.get_transaction_count(checksummed, state)
         )
 
     def get_block_number(self) -> int:
-        return self._w3.eth.block_number
+        return self._call_with_failover(lambda: self._w3.eth.block_number)
 
     # ── Gas estimation ────────────────────────────────────────────────────────
 
@@ -244,7 +314,7 @@ class AlchemyClient:
         Returns 300_000 on failure (conservative upper bound for a swap).
         """
         try:
-            estimated = self._w3.eth.estimate_gas(tx_params)
+            estimated = self._call_with_failover(lambda: self._w3.eth.estimate_gas(tx_params))
             return int(estimated * 1.20)   # +20 % buffer
         except Exception as exc:
             print(f"[AlchemyClient] estimate_gas failed ({exc}), using 300_000")
