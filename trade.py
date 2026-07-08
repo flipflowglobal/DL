@@ -108,10 +108,13 @@ def run(live: bool = False, flash: bool = False) -> None:
     risk      = RiskManager(
         max_daily_trades=int(os.getenv("MAX_DAILY_TRADES", "20")),
         max_position_usd=float(os.getenv("MAX_POSITION_USD", "2000")),
+        max_drawdown_pct=float(os.getenv("MAX_DRAWDOWN_PCT", "0.20")),
     )
     strategy  = MeanReversionStrategy(
         window=int(os.getenv("STRATEGY_WINDOW", "12")),
         threshold=float(os.getenv("STRATEGY_THRESHOLD", "0.015")),
+        require_mean_reversion=os.getenv("STRATEGY_REQUIRE_MEAN_REVERSION", "true").lower()
+        in ("1", "true", "yes"),
     )
     arb       = ArbitrageScanner(rpc_url=rpc_url)
     liquidity = LiquidityMonitor()
@@ -193,6 +196,7 @@ def run(live: bool = False, flash: bool = False) -> None:
             time.sleep(TRADE_INTERVAL)
             continue
         print(f"  ETH/USD  : ${eth_price:,.2f}")
+        portfolio.record_equity_point()
 
         # 2. DEX liquidity check
         dex_price = liquidity.get_price()
@@ -223,7 +227,7 @@ def run(live: bool = False, flash: bool = False) -> None:
                 est_profit_pct = (nexus_result.profit_ratio - 1.0) * 100.0
                 est_profit_usd = est_profit_pct / 100.0 * FLASH_LOAN_AMOUNT_ETH * eth_price
                 print(f"  FLASH ARB: cycle={nexus_result.cycle} profit={est_profit_pct:.3f}%  est ${est_profit_usd:.2f}")
-                if est_profit_usd >= MIN_PROFIT_USD and risk.can_trade():
+                if est_profit_usd >= MIN_PROFIT_USD and risk.can_trade(equity_curve=portfolio.equity_values()):
                     try:
                         # On-chain profit floor (WETH wei): require realised
                         # net profit to be at least half the off-chain estimate
@@ -261,7 +265,7 @@ def run(live: bool = False, flash: bool = False) -> None:
                       f"→ sell {opp['sell_on']} @ ${opp['sell_price']:.2f} "
                       f"| spread {opp['spread_pct']:.3f}% | est ${est_profit:.2f}")
 
-                if est_profit >= MIN_PROFIT_USD and risk.can_trade():
+                if est_profit >= MIN_PROFIT_USD and risk.can_trade(equity_curve=portfolio.equity_values()):
                     if live:
                         gas_cost = executor.estimate_gas_usd()
                         if gas_cost <= GAS_BUDGET_USD:
@@ -285,9 +289,11 @@ def run(live: bool = False, flash: bool = False) -> None:
             else:
                 # 5. Strategy signal (mean-reversion)
                 signal_val = strategy.signal(eth_price)
-                print(f"  SIGNAL   : {signal_val}")
+                half_life = strategy.half_life()
+                hl_display = f"{half_life:.1f} ticks" if half_life else "n/a"
+                print(f"  SIGNAL   : {signal_val}  (OU half-life: {hl_display})")
 
-                if not risk.can_trade():
+                if not risk.can_trade(equity_curve=portfolio.equity_values()):
                     print("  [RISK] Daily trade limit reached — holding")
                 elif signal_val == "BUY" and portfolio.balance_usd >= eth_price * TRADE_SIZE_ETH:
                     if live:
@@ -342,6 +348,16 @@ def run(live: bool = False, flash: bool = False) -> None:
     print(f"  ETH balance : {final['balance_eth']:.6f}")
     print(f"  Total P&L   : ${final['pnl_usd']:+.2f}")
     print(f"  Trades      : {final['trade_count']}")
+
+    # Annualize assuming one equity sample per scan cycle (periods_per_year =
+    # seconds/year ÷ SCAN_INTERVAL). Metrics are only meaningful with several
+    # equity samples — reported anyway so partial runs still show something.
+    periods_per_year = (365.25 * 24 * 3600) / max(TRADE_INTERVAL, 1)
+    perf = portfolio.performance_metrics(periods_per_year=periods_per_year)
+    print(f"  Sharpe ratio : {perf['sharpe_ratio']:.3f}")
+    print(f"  Sortino ratio: {perf['sortino_ratio']:.3f}")
+    print(f"  Max drawdown : {perf['max_drawdown_pct']:.2f}%")
+    print(f"  Win rate     : {perf['win_rate_pct']:.1f}%")
     print()
     portfolio.save_trade_log()
     print("  Trade log saved → vault/trade_log.json")
