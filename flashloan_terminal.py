@@ -68,6 +68,7 @@ _GREEN   = "\033[92m"
 _RED     = "\033[91m"
 _YELLOW  = "\033[93m"
 _CYAN    = "\033[96m"
+_REDLINE = "\033[91m"
 _DIM     = "\033[2m"
 _RESET   = "\033[0m"
 
@@ -113,9 +114,9 @@ def _has_private_key() -> bool:
 
 def _banner() -> None:
     print()
-    print(_c("  ╔══════════════════════════════════════════════════════════════╗", _CYAN))
-    print(_c("  ║         AUREON Flash Loan Terminal  —  Local Host           ║", _CYAN))
-    print(_c("  ╚══════════════════════════════════════════════════════════════╝", _CYAN))
+    print(_c("  ╔══════════════════════════════════════════════════════════════╗", _REDLINE))
+    print(_c("  ║        D.L Flashloans Redline  —  Termux / Local Host       ║", _REDLINE))
+    print(_c("  ╚══════════════════════════════════════════════════════════════╝", _REDLINE))
     print()
     print(f"  {_c('Wallet', _BOLD)}   : {_load_wallet_address()}")
     print(f"  {_c('Network', _BOLD)}  : {_chain_name()}")
@@ -131,15 +132,15 @@ def _banner() -> None:
 # ── Menu ─────────────────────────────────────────────────────────────────────
 
 def _menu() -> None:
-    print(_c("  ┌─────────────────────────────────────┐", _DIM))
-    print(_c("  │", _DIM) + f"  {_c('1', _BOLD)} Scan for arbitrage opportunities  " + _c("│", _DIM))
-    print(_c("  │", _DIM) + f"  {_c('2', _BOLD)} Execute flash loan (single)        " + _c("│", _DIM))
-    print(_c("  │", _DIM) + f"  {_c('3', _BOLD)} Auto-scan loop (continuous)        " + _c("│", _DIM))
-    print(_c("  │", _DIM) + f"  {_c('4', _BOLD)} Show system status                 " + _c("│", _DIM))
-    print(_c("  │", _DIM) + f"  {_c('5', _BOLD)} Show trade history                 " + _c("│", _DIM))
-    print(_c("  │", _DIM) + f"  {_c('6', _BOLD)} Show configuration                 " + _c("│", _DIM))
-    print(_c("  │", _DIM) + f"  {_c('q', _BOLD)} Quit                               " + _c("│", _DIM))
-    print(_c("  └─────────────────────────────────────┘", _DIM))
+    print(_c("  ┌─────────────────────────────────────┐", _REDLINE))
+    print(_c("  │", _REDLINE) + f"  {_c('1', _BOLD)} Scan for arbitrage opportunities  " + _c("│", _REDLINE))
+    print(_c("  │", _REDLINE) + f"  {_c('2', _BOLD)} Execute flash loan (single)        " + _c("│", _REDLINE))
+    print(_c("  │", _REDLINE) + f"  {_c('3', _BOLD)} Auto-scan loop (continuous)        " + _c("│", _REDLINE))
+    print(_c("  │", _REDLINE) + f"  {_c('4', _BOLD)} Show system status                 " + _c("│", _REDLINE))
+    print(_c("  │", _REDLINE) + f"  {_c('5', _BOLD)} Show trade history                 " + _c("│", _REDLINE))
+    print(_c("  │", _REDLINE) + f"  {_c('6', _BOLD)} Show configuration                 " + _c("│", _REDLINE))
+    print(_c("  │", _REDLINE) + f"  {_c('q', _BOLD)} Quit                               " + _c("│", _REDLINE))
+    print(_c("  └─────────────────────────────────────┘", _REDLINE))
 
 
 # ── Core engine ──────────────────────────────────────────────────────────────
@@ -599,7 +600,7 @@ def interactive(terminal: FlashLoanTerminal) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="AUREON Flash Loan Terminal — interactive flash loan system",
+        description="D.L Flashloans Redline — interactive flash loan system",
     )
     parser.add_argument(
         "--scan", action="store_true",
