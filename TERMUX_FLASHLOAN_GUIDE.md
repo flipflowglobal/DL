@@ -332,7 +332,7 @@ python flashloan_terminal.py
 
 ```
   ╔══════════════════════════════════════════════════════════════╗
-  ║        D.L Flashloans Redline  —  Termux / Local Host       ║
+  ║   D.L Platform Flashloans Redline  —  Termux / Local Host   ║
   ╚══════════════════════════════════════════════════════════════╝
 
   Wallet   : 0xYourAddress

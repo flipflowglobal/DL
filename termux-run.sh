@@ -1,6 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # ─────────────────────────────────────────────────────────────────────────────
-# D.L — Flashloans Redline Quick-Launch Menu
+# D.L Platform — Flashloans Redline Quick-Launch Menu
 # Branch: termux/android-build
 #
 # Usage:
