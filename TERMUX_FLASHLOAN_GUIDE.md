@@ -1,4 +1,4 @@
-# D.L — Termux Flashloans Redline Guide
+# D.L — Flashloans Redline Termux Guide
 
 Complete step-by-step instructions for setting up the Solidity compiler and
 running the flash loan system on **Android Termux**.
