@@ -114,7 +114,7 @@ def _has_private_key() -> bool:
 def _banner() -> None:
     print()
     print(_c("  ╔══════════════════════════════════════════════════════════════╗", _RED))
-    print(_c("  ║       D.L Flashloans Redline  —  Termux / Local Host        ║", _RED))
+    print(_c("  ║        D.L Flashloans Redline  —  Termux / Local Host       ║", _RED))
     print(_c("  ╚══════════════════════════════════════════════════════════════╝", _RED))
     print()
     print(f"  {_c('Wallet', _BOLD)}   : {_load_wallet_address()}")
