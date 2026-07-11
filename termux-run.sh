@@ -1,6 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # ─────────────────────────────────────────────────────────────────────────────
-# AUREON — Termux Quick-Launch Menu
+# D.L — Flashloans Redline Quick-Launch Menu
 # Branch: termux/android-build
 #
 # Usage:
@@ -57,9 +57,9 @@ CHAIN_DISP="Chain ${CHAIN_ID:-1}"
 # ── Banner ────────────────────────────────────────────────────────────────────
 show_banner() {
     echo
-    echo -e "${CYAN}${BOLD}  ╔══════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${CYAN}${BOLD}  ║      AUREON  —  Termux Quick-Launcher                    ║${NC}"
-    echo -e "${CYAN}${BOLD}  ╚══════════════════════════════════════════════════════════╝${NC}"
+    echo -e "${RED}${BOLD}  ╔══════════════════════════════════════════════════════════╗${NC}"
+    echo -e "${RED}${BOLD}  ║     D.L  —  Flashloans Redline Quick-Launcher            ║${NC}"
+    echo -e "${RED}${BOLD}  ╚══════════════════════════════════════════════════════════╝${NC}"
     echo
     echo -e "  Wallet   : ${WALLET_DISP}"
     echo -e "  Network  : ${CHAIN_DISP}"

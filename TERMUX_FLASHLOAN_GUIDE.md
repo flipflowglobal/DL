@@ -1,4 +1,4 @@
-# AUREON — Termux Flash Loan System Guide
+# D.L — Termux Flashloans Redline Guide
 
 Complete step-by-step instructions for setting up the Solidity compiler and
 running the flash loan system on **Android Termux**.
@@ -332,7 +332,7 @@ python flashloan_terminal.py
 
 ```
   ╔══════════════════════════════════════════════════════════════╗
-  ║         AUREON Flash Loan Terminal  —  Local Host           ║
+  ║        D.L Flashloans Redline  —  Termux / Local Host       ║
   ╚══════════════════════════════════════════════════════════════╝
 
   Wallet   : 0xYourAddress
