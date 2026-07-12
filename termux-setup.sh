@@ -3,7 +3,7 @@
 # D.L Platform — Termux / Android Full Setup
 #
 # Run bash termux-dependencies.sh FIRST (system packages + heavy pip builds),
-# then this script (venv, Cython, .env, wallet, smoke test).
+# then this script (venv, engine cleanup, .env, wallet, smoke test).
 #
 # Usage:
 #   bash termux-setup.sh              # interactive (prompts for optional steps)
@@ -13,7 +13,7 @@
 #
 # Flags:
 #   -y / --yes          non-interactive: skip all optional prompts
-#   --skip-cython       skip Cython compilation
+#   --skip-cython       skip the engine cleanup step (stale-.so removal)
 #   --skip-solidity     skip Solidity compiler test
 #   --skip-tests        skip the verification step at the end
 #   --venv PATH         virtual-env path (default: venv)
@@ -97,9 +97,9 @@ info "Python $PY_VER — OK"
 step "Virtual environment ($VENV_PATH)"
 if [[ ! -d "$VENV_PATH" ]]; then
     info "Creating venv at $VENV_PATH …"
-    # --system-site-packages: reuse the heavy builds (numpy, cython) already
-    # installed by termux-dependencies.sh, and pkg-installed psutil, instead
-    # of rebuilding them from source inside an isolated venv (slow on-device).
+    # --system-site-packages: reuse the heavy numpy build already installed by
+    # termux-dependencies.sh, and pkg-installed psutil, instead of rebuilding
+    # them from source inside an isolated venv (slow on-device).
     "$PYTHON" -m venv --system-site-packages "$VENV_PATH" \
         || "$PYTHON" -m venv "$VENV_PATH" \
         || die "venv creation failed. Try: pkg install python"
@@ -130,18 +130,19 @@ info "Installing supplemental packages (numpy, aiohttp, rich) …"
 "$PIP" install "numpy>=1.24.0" "aiohttp>=3.9.0" "rich>=13.0.0" --quiet
 info "All Python dependencies installed"
 
-# ── Step 6: Cython hot-path modules ──────────────────────────────────────────
-step "Cython hot-path compilation"
+# ── Step 6: Engine modules (pure Python) ─────────────────────────────────────
+step "Engine modules"
 if [[ $SKIP_CYTHON -eq 1 ]]; then
     info "Skipped via --skip-cython flag"
-elif ask_y "Compile Cython modules? (~2 min, uses ARM64-safe -O2 flags)"; then
-    "$PIP" install "cython>=3.0.0" --quiet
-    info "Compiling engine/portfolio.pyx, risk_manager.pyx, mean_reversion.pyx …"
-    "$PYTHON" setup_cython.py build_ext --inplace \
-        && info "Cython extensions compiled — hot-paths active" \
-        || warn "Cython compilation failed — pure-Python fallbacks will be used (still fully functional)"
 else
-    info "Skipped — pure-Python fallbacks active"
+    # The engine runs as pure Python. setup_cython.py compiles nothing now; it
+    # only removes any stale compiled .so left by an older checkout — those
+    # shadow the maintained .py modules and cause signature/import errors
+    # (e.g. RiskManager __cinit__() got an unexpected keyword 'max_drawdown_pct').
+    # Fast and safe.
+    "$PYTHON" setup_cython.py \
+        && info "Engine ready (pure Python; cleaned stale compiled modules if any)" \
+        || warn "Engine cleanup hit an issue — pure-Python modules still work"
 fi
 
 # ── Step 7: Solidity compiler ─────────────────────────────────────────────────
@@ -248,7 +249,7 @@ echo "  Quick reference: cat TERMUX_QUICK_REFERENCE.md"
 echo
 echo "  Platform limits:"
 echo "    uvloop:     disabled → asyncio (fully functional)"
-echo "    Cython:     ARM64 -O2 (no -march=native)"
+echo "    Engine:     pure Python (no Cython build needed)"
 echo "    Solidity:   4-layer fallback (works offline)"
 echo "    Docker:     unavailable — use Python directly"
 echo "    playwright: unavailable — DL_SYSTEM quest automation skipped"
