@@ -61,6 +61,20 @@ from engine.execution.executor     import Executor
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
+# ── ANSI colour helpers (matches flashloan_terminal.py / termux-run.sh) ──────
+
+_BOLD    = "\033[1m"
+_GREEN   = "\033[92m"
+_RED     = "\033[91m"
+_YELLOW  = "\033[93m"
+_DIM     = "\033[2m"
+_RESET   = "\033[0m"
+
+
+def _c(text: str, colour: str) -> str:
+    return f"{colour}{text}{_RESET}"
+
+
 def _load_wallet_address() -> str:
     vault = os.path.join(os.path.dirname(__file__), "vault", "wallet.json")
     if os.path.exists(vault):
@@ -77,17 +91,19 @@ def _banner(live: bool, flash: bool = False) -> None:
     else:
         mode = "PAPER TRADING"
     print()
-    print("  ╔══════════════════════════════════════════════════╗")
-    print(f"  ║  AUREON Trading Bot  —  {mode:<24}║")
-    print("  ╚══════════════════════════════════════════════════╝")
-    print(f"  Wallet  : {_load_wallet_address()}")
-    print(f"  Interval: {TRADE_INTERVAL}s  |  Trade size: {TRADE_SIZE_ETH} ETH")
-    print(f"  Min profit: ${MIN_PROFIT_USD}  |  Gas budget: ${GAS_BUDGET_USD}")
+    print(_c("  ╔══════════════════════════════════════════════════════════════╗", _RED))
+    print(_c(f"  ║   D.L Platform Trading Bot  —  {mode:<30}║", _RED))
+    print(_c("  ╚══════════════════════════════════════════════════════════════╝", _RED))
+    print()
+    print(f"  {_c('Wallet', _BOLD)}   : {_load_wallet_address()}")
+    print(f"  {_c('Interval', _BOLD)} : {TRADE_INTERVAL}s  |  Trade size: {TRADE_SIZE_ETH} ETH")
+    print(f"  {_c('Min P&L', _BOLD)}  : ${MIN_PROFIT_USD}  |  Gas budget: ${GAS_BUDGET_USD}")
     if flash:
-        print(f"  Flash borrow: {FLASH_LOAN_AMOUNT_ETH} ETH  |  DRY_RUN={DRY_RUN}")
+        print(f"  {_c('Borrow', _BOLD)}   : {FLASH_LOAN_AMOUNT_ETH} ETH")
+    print(f"  {_c('DRY_RUN', _BOLD)}  : {_c('ON — no transactions broadcast', _GREEN) if DRY_RUN else _c('OFF — LIVE MODE', _RED)}")
     print()
     if live or flash:
-        print("  *** LIVE MODE — real funds will be used ***")
+        print(_c("  *** LIVE MODE — real funds will be used ***", _YELLOW))
         confirm = input("  Type YES to confirm: ").strip()
         if confirm != "YES":
             print("  Aborted.")

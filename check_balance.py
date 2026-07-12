@@ -14,6 +14,17 @@ from dotenv import load_dotenv
 
 load_dotenv(".env")
 
+# ── ANSI colour helpers (matches flashloan_terminal.py / termux-run.sh) ──────
+
+_BOLD  = "\033[1m"
+_RED   = "\033[91m"
+_RESET = "\033[0m"
+
+
+def _c(text: str, colour: str) -> str:
+    return f"{colour}{text}{_RESET}"
+
+
 PRIVATE_KEY = os.getenv("PRIVATE_KEY")
 RPC_URL     = os.getenv("RPC_URL")
 
@@ -32,6 +43,12 @@ if not wallet.is_connected():
 balance_eth = wallet.get_balance_eth()
 chain_id    = wallet.w3.eth.chain_id
 
-print(f"Wallet address : {wallet.address}")
-print(f"Chain ID       : {chain_id}")
-print(f"Balance (ETH)  : {balance_eth:.6f}")
+print()
+print(_c("  ╔══════════════════════════════════════════════════════════════╗", _RED))
+print(_c("  ║   D.L Platform Wallet Balance  —  Termux / Local Host        ║", _RED))
+print(_c("  ╚══════════════════════════════════════════════════════════════╝", _RED))
+print()
+print(f"  {_c('Wallet', _BOLD)}  : {wallet.address}")
+print(f"  {_c('Chain', _BOLD)}   : {chain_id}")
+print(f"  {_c('Balance', _BOLD)} : {balance_eth:.6f} ETH")
+print()
