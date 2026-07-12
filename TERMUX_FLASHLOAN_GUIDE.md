@@ -238,15 +238,16 @@ python compiler.py
 
 Expected output:
 ```
-╔══════════════════════════════════════════════════╗
-║        AUREON CONTRACT COMPILER v2.0             ║
-╠══════════════════════════════════════════════════╣
-║  Network:  Sepolia                               ║
-║  Wallet:   0xYourAddress...                      ║
-║  Balance:  0.050000                              ║
-╠══════════════════════════════════════════════════╣
-║  Compile: solcx(ARM64) → arm-solc → Remix → embed ║
-╚══════════════════════════════════════════════════╝
+  ╔══════════════════════════════════════════════════════════════╗
+  ║   D.L Platform Contract Compiler  —  Termux / Local Host     ║
+  ╚══════════════════════════════════════════════════════════════╝
+
+  Network : Sepolia
+  Wallet  : 0xYourAddress...
+  Balance : 0.050000 ETH
+  Profit →: 0xYourAddress
+  ────────────────────────────────────────────────────────────────
+  Compile: solcx(ARM64) → arm-solc → Remix → embed
 
 [INFO] [COMPILE] Starting FlashLoanArbitrage (chain_id=11155111) …
 [INFO] [COMPILE] Layer 1 (py-solc-x ARM64) succeeded

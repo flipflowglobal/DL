@@ -619,21 +619,33 @@ def save_artifacts(name: str, compiled: dict, address: str):
 # MAIN
 # ═══════════════════════════════════════════════════════════════════════════════
 
+# ── ANSI colour helpers (matches flashloan_terminal.py / termux-run.sh) ──────
+
+_BOLD  = "\033[1m"
+_RED   = "\033[91m"
+_DIM   = "\033[2m"
+_RESET = "\033[0m"
+
+
+def _c(text: str, colour: str) -> str:
+    return f"{colour}{text}{_RESET}"
+
+
 def _banner(w3: Web3, account):
     chain_id = w3.eth.chain_id
     network  = {1: "Mainnet", 11155111: "Sepolia", 5: "Goerli"}.get(chain_id, f"Chain {chain_id}")
     balance  = w3.from_wei(w3.eth.get_balance(account.address), "ether")
     print()
-    print("╔══════════════════════════════════════════════════╗")
-    print("║        AUREON CONTRACT COMPILER v2.0             ║")
-    print("╠══════════════════════════════════════════════════╣")
-    print(f"║  Network:  {network:<38}║")
-    print(f"║  Wallet:   {account.address[:20]}...         ║")
-    print(f"║  Balance:  {float(balance):<38.6f}║")
-    print(f"║  Profit →  {(PROFIT_WALLET or 'NOT SET')[:40]:<40}║"[:52] + "║")
-    print("╠══════════════════════════════════════════════════╣")
-    print("║  Compile: solcx(ARM64) → arm-solc → Remix → embed ║")
-    print("╚══════════════════════════════════════════════════╝")
+    print(_c("  ╔══════════════════════════════════════════════════════════════╗", _RED))
+    print(_c("  ║   D.L Platform Contract Compiler  —  Termux / Local Host     ║", _RED))
+    print(_c("  ╚══════════════════════════════════════════════════════════════╝", _RED))
+    print()
+    print(f"  {_c('Network', _BOLD)} : {network}")
+    print(f"  {_c('Wallet', _BOLD)}  : {account.address[:20]}...")
+    print(f"  {_c('Balance', _BOLD)} : {float(balance):.6f} ETH")
+    print(f"  {_c('Profit →', _BOLD)}: {PROFIT_WALLET or 'NOT SET'}")
+    print(_c("  ────────────────────────────────────────────────────────────────", _DIM))
+    print("  Compile: solcx(ARM64) → arm-solc → Remix → embed")
     print()
 
 
