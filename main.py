@@ -58,11 +58,74 @@ except Exception:
     _watchdog_bus    = None  # type: ignore[assignment]
     _watchdog_router = None  # type: ignore[assignment]
 
+# ── Revenue system (RPC health monitor + on-chain revenue ledger) ─────────────
+import os as _os_rev
+from datetime import datetime as _dt_rev, timezone as _tz_rev
+
+_REPO_DIR = _os_rev.path.dirname(_os_rev.path.abspath(__file__))
+
+try:
+    from revenue_system import (
+        ChainMonitor        as _ChainMonitor,
+        get_daily_summary   as _revenue_daily_summary,
+        get_total_net_profit as _revenue_total_net,
+    )
+    _REVENUE_AVAILABLE = True
+except Exception:
+    _REVENUE_AVAILABLE = False
+    _ChainMonitor = None  # type: ignore[assignment]
+
+# ── DL_SYSTEM multi-agent orchestrator ────────────────────────────────────────
+try:
+    from DL_SYSTEM.core.orchestrator import Orchestrator as _DLOrchestrator
+    _DLSYSTEM_AVAILABLE = True
+except Exception:
+    _DLSYSTEM_AVAILABLE = False
+    _DLOrchestrator = None  # type: ignore[assignment]
+
 logger = logging.getLogger("aureon.main")
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
 # ── Module-level task tracking ────────────────────────────────────────────────
 _agent_task: asyncio.Task | None = None
+_revenue_monitor_task: asyncio.Task | None = None
+_dlsystem_task: asyncio.Task | None = None
+
+# DL_SYSTEM orchestrator run state (surfaced at GET /dlsystem/status)
+_dlsystem_state: dict = {"cycles": 0, "last_cycle_at": None, "last_error": None}
+
+
+def _flag_enabled(name: str, default: str = "true") -> bool:
+    return _os_rev.getenv(name, default).lower() in ("1", "true", "yes", "on")
+
+
+async def _revenue_monitor_loop(interval: float) -> None:
+    """Run the multi-chain RPC health monitor forever (records to revenue DB)."""
+    try:
+        monitor = _ChainMonitor(base_dir=_REPO_DIR, interval=interval)
+        await monitor.run(interval=interval)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — daemon must never crash the app
+        logger.warning("Revenue chain monitor stopped (non-fatal): %s", exc)
+
+
+async def _dlsystem_loop(interval: float) -> None:
+    """Run the DL_SYSTEM orchestrator cycle periodically in a worker thread."""
+    orch = _DLOrchestrator()
+    running_loop = asyncio.get_event_loop()
+    while True:
+        try:
+            await running_loop.run_in_executor(None, orch.run_cycle)
+            _dlsystem_state["cycles"] += 1
+            _dlsystem_state["last_cycle_at"] = _dt_rev.now(_tz_rev.utc).isoformat()
+            _dlsystem_state["last_error"] = None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — one bad cycle must not kill the loop
+            _dlsystem_state["last_error"] = str(exc)
+            logger.warning("DL_SYSTEM cycle error (non-fatal): %s", exc)
+        await asyncio.sleep(interval)
 
 
 # --------------------------------------------------
@@ -128,10 +191,41 @@ async def lifespan(app: FastAPI):
         except Exception as exc:
             logger.warning("Hot-swap watcher failed to start (non-fatal): %s", exc)
 
+    # ── Revenue chain monitor (RPC health across 6 chains → revenue DB) ──────
+    global _revenue_monitor_task, _dlsystem_task
+    if _REVENUE_AVAILABLE and _flag_enabled("REVENUE_MONITOR_ENABLED"):
+        try:
+            _rev_interval = float(_os_rev.getenv("REVENUE_MONITOR_INTERVAL", "60"))
+            _revenue_monitor_task = asyncio.create_task(_revenue_monitor_loop(_rev_interval))
+            logger.info("Revenue chain monitor online (interval=%.0fs)", _rev_interval)
+        except Exception as exc:
+            logger.warning("Revenue chain monitor failed to start (non-fatal): %s", exc)
+    elif not _REVENUE_AVAILABLE:
+        logger.info("revenue_system unavailable — chain monitor not started")
+
+    # ── DL_SYSTEM multi-agent orchestrator (periodic cycles) ─────────────────
+    if _DLSYSTEM_AVAILABLE and _flag_enabled("DLSYSTEM_ENABLED"):
+        try:
+            _dl_interval = float(_os_rev.getenv("DLSYSTEM_INTERVAL", "600"))
+            _dlsystem_task = asyncio.create_task(_dlsystem_loop(_dl_interval))
+            logger.info("DL_SYSTEM orchestrator online (interval=%.0fs)", _dl_interval)
+        except Exception as exc:
+            logger.warning("DL_SYSTEM failed to start (non-fatal): %s", exc)
+    elif not _DLSYSTEM_AVAILABLE:
+        logger.info("DL_SYSTEM unavailable — orchestrator not started")
+
     logger.info("Cognitive system online — multi-agent registry ready")
     yield
 
     # ── Teardown ─────────────────────────────────────────────────────────────
+    for _bg_task in (_revenue_monitor_task, _dlsystem_task):
+        if _bg_task is not None:
+            _bg_task.cancel()
+            try:
+                await _bg_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+
     if _WATCHDOG_AVAILABLE and _watchdog_kernel:
         try:
             await _watchdog_kernel.stop()
@@ -644,3 +738,61 @@ async def clear_memory(agent_id: str) -> dict:
     """Remove every persisted key for *agent_id*."""
     await memory.clear(agent_id)
     return {"agent_id": agent_id, "cleared": True}
+
+
+# --------------------------------------------------
+# REVENUE SYSTEM  (on-chain revenue ledger + RPC health)
+# --------------------------------------------------
+
+@app.get("/revenue/summary", summary="Daily on-chain revenue aggregates")
+async def revenue_summary(date: Optional[str] = None) -> dict:
+    """Aggregated revenue for a day (default today) from the revenue DB."""
+    if not _REVENUE_AVAILABLE:
+        raise HTTPException(status_code=503, detail="revenue_system unavailable")
+    rows = _revenue_daily_summary(_REPO_DIR, date)
+    return {"date": date, "rows": rows}
+
+
+@app.get("/revenue/total", summary="Total net profit (all time)")
+async def revenue_total(chain: Optional[str] = None, project: Optional[str] = None) -> dict:
+    """Total net profit across all recorded trades, optionally filtered."""
+    if not _REVENUE_AVAILABLE:
+        raise HTTPException(status_code=503, detail="revenue_system unavailable")
+    total = _revenue_total_net(_REPO_DIR, chain, project)
+    return {"chain": chain, "project": project, "net_profit_usd": total}
+
+
+@app.get("/revenue/chains", summary="Live RPC health across monitored chains")
+async def revenue_chains() -> dict:
+    """On-demand health probe of all monitored chains (also records a sample)."""
+    if not _REVENUE_AVAILABLE or _ChainMonitor is None:
+        raise HTTPException(status_code=503, detail="revenue_system unavailable")
+    monitor = _ChainMonitor(base_dir=_REPO_DIR)
+    results = await monitor.check_all()
+    return {
+        "monitor_running": _revenue_monitor_task is not None and not _revenue_monitor_task.done(),
+        "chains": [
+            {
+                "chain":        r.chain,
+                "status":       r.status,
+                "block_number": r.block_number,
+                "latency_ms":   r.latency_ms,
+                "error":        r.error,
+            }
+            for r in results
+        ],
+    }
+
+
+# --------------------------------------------------
+# DL_SYSTEM  (multi-agent orchestrator)
+# --------------------------------------------------
+
+@app.get("/dlsystem/status", summary="DL_SYSTEM orchestrator status")
+async def dlsystem_status() -> dict:
+    """Report whether the DL_SYSTEM orchestrator loop is running and its cadence."""
+    return {
+        "available": _DLSYSTEM_AVAILABLE,
+        "running":   _dlsystem_task is not None and not _dlsystem_task.done(),
+        **_dlsystem_state,
+    }
