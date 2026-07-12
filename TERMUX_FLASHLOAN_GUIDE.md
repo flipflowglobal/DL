@@ -88,7 +88,7 @@ PROFIT_WALLET=0xYourAddress
 ```bash
 python -c "from web3 import Web3; print('web3 OK')"
 python -c "from engine.market_data import MarketData; print('engine OK')"
-python -m pytest tests/ -q --tb=short
+python scripts/smoke_test.py
 ```
 
 ---
