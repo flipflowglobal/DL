@@ -1,7 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # ─────────────────────────────────────────────────────────────────────────────
-# AUREON — Termux System Dependency Installer
-# Branch: termux/android-build
+# D.L Platform — Termux System Dependency Installer
 #
 # Run this FIRST, before termux-setup.sh:
 #   bash termux-dependencies.sh
@@ -27,9 +26,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_ROOT"
 
 echo
-echo "  ╔════════════════════════════════════════════════════╗"
-echo "  ║    AUREON Termux — System Dependency Installer     ║"
-echo "  ╚════════════════════════════════════════════════════╝"
+echo -e "  ${RED}\033[1m╔══════════════════════════════════════════════════════════════╗${NC}"
+echo -e "  ${RED}\033[1m║   D.L Platform  —  Termux System Dependency Installer        ║${NC}"
+echo -e "  ${RED}\033[1m╚══════════════════════════════════════════════════════════════╝${NC}"
 echo
 
 # ── 1. Update & upgrade ───────────────────────────────────────────────────────
