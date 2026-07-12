@@ -115,23 +115,42 @@ extensions = [
     ),
 ]
 
-# ── Generate annotated HTML reports ──────────────────────────────────────────
-# Creates engine/*.html files showing which lines were compiled to C vs Python.
-# Useful for profiling Cython coverage.
-CythonOptions.annotate = True
-
 # ── Build ─────────────────────────────────────────────────────────────────────
-setup(
-    name        = "aureon_engine",
-    version     = "1.0.0",
-    description = "AUREON compiled trading engine extensions",
-    ext_modules = cythonize(
-        extensions,
-        compiler_directives = DIRECTIVES,
-        annotate            = True,
-        nthreads            = os.cpu_count() or 1,   # parallel compilation
-        force               = False,                  # skip unchanged files
-        quiet               = False,
-    ),
-    zip_safe = False,
-)
+# NOTE: cythonize() with nthreads>1 spawns worker processes. Python 3.14 changed
+# the default multiprocessing start method to 'forkserver', which re-imports this
+# module in each child — so this whole block MUST sit under `if __name__ ==
+# "__main__"`, otherwise the re-import re-triggers the spawn and raises
+# `RuntimeError: An attempt has been made to start a new process before the
+# current process has finished its bootstrapping phase`.
+def _nthreads() -> int:
+    # On Android/Termux, forkserver's socket handshake is unreliable and errors
+    # with `ConnectionResetError: [Errno 104] Connection reset by peer`. Only 3
+    # files are compiled, so serial (nthreads=1, no subprocesses at all) is both
+    # safe and fast. Desktops keep parallel compilation.
+    if _is_termux():
+        return 1
+    return os.cpu_count() or 1
+
+
+def main() -> None:
+    # Generate annotated engine/*.html reports (compiled-to-C vs Python coverage).
+    CythonOptions.annotate = True
+
+    setup(
+        name        = "aureon_engine",
+        version     = "1.0.0",
+        description = "AUREON compiled trading engine extensions",
+        ext_modules = cythonize(
+            extensions,
+            compiler_directives = DIRECTIVES,
+            annotate            = True,
+            nthreads            = _nthreads(),
+            force               = False,                  # skip unchanged files
+            quiet               = False,
+        ),
+        zip_safe = False,
+    )
+
+
+if __name__ == "__main__":
+    main()
