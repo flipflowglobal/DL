@@ -37,10 +37,10 @@ git clone --depth 1 https://github.com/flipflowglobal/D.L.git D.L
 ## 2. Setup (run in order)
 
 ```bash
-# Step 1: System packages (pkg installs, numpy, cython, requirements)
+# Step 1: System packages (pkg installs, numpy, requirements)
 bash termux-dependencies.sh
 
-# Step 2: Full setup (venv, pip, Cython compile, .env, wallet, verification)
+# Step 2: Full setup (venv, pip, engine cleanup, .env, wallet, verification)
 bash termux-setup.sh
 
 # Or non-interactive (skip all optional prompts):
@@ -63,7 +63,7 @@ alone).
 | `venv creation failed` | `python`/`ensurepip` not fully installed | `pkg reinstall -y python` then `python -m venv venv` |
 | pip build fails on a package (e.g. `numpy`, `web3`) | Missing compiler/headers, or no prebuilt ARM64 wheel yet | `pkg install -y clang make libffi openssl rust cmake pkg-config` then retry; as a last resort skip it and note the gap in `python scripts/smoke_test.py` output |
 | `No space left on device` | Android storage full (builds/venv are large) | `df -h $PREFIX`; clear space, or set `--venv /sdcard/venv` on external storage (slower, but works) |
-| Cython compile fails | Toolchain mismatch | Harmless — `trade.py`/`flashloan_terminal.py` fall back to pure Python automatically. Re-run with `--skip-cython` to silence it |
+| Import/signature error like `RiskManager __cinit__() got an unexpected keyword` | Stale compiled `.so` from an old checkout shadowing the maintained `.py` | `rm -f engine/*.so engine/strategies/*.so` (or just re-run `bash termux-setup.sh` — Step 6 cleans them) |
 | Solidity smoke-test fails | `py-solc-x` blocked or solc download blocked | Harmless — `compiler.py` falls through Layer 2 → 3 → 4 automatically (see §10). Re-run with `--skip-solidity` |
 | Script stops with `set -euo pipefail` on an unexpected command | A step hit a hard error | Fix the reported error, then just re-run `bash termux-setup.sh` — completed steps are skipped |
 
@@ -141,11 +141,12 @@ pip install "numpy>=1.24.0" "aiohttp>=3.9.0" "rich>=13.0.0"
 #   psutil specifically → install via pkg instead of pip (ARM64-safe):
 #     pkg install -y python-psutil
 
-# ── Step 6: Cython hot-path modules (optional) ────────────────────────────
-pip install "cython>=3.0.0"
-python setup_cython.py build_ext --inplace
-#   Fails → skip it. Pure-Python fallbacks are used automatically, nothing
-#   else breaks. (engine/*.py falls back with `try: import <cext> except ImportError`)
+# ── Step 6: Engine modules (pure Python) ──────────────────────────────────
+python setup_cython.py
+#   The engine runs as pure Python — nothing is compiled. This just removes
+#   any stale compiled .so from an older checkout that would otherwise shadow
+#   the maintained .py modules and cause import/signature errors. Safe to skip
+#   on a fresh clone (there's nothing to clean).
 
 # ── Step 7: Solidity compiler (optional smoke test) ───────────────────────
 pip install "py-solc-x>=2.0.0"
@@ -292,7 +293,7 @@ python -m DL_SYSTEM.core.state_manager
 
 ### Build System
 ```bash
-python setup_cython.py build_ext --inplace   # Cython only (ARM64-safe flags)
+python setup_cython.py                       # engine is pure Python — cleans stale .so if any
 python compiler.py --compile-only            # Solidity only, no deploy
 ```
 
@@ -365,18 +366,24 @@ ssh -p 8022 u0_a123@<device-ip>
 
 ---
 
-## 9. Cython Build (ARM64)
+## 9. Engine Modules (pure Python)
+
+The engine (`engine/portfolio.py`, `engine/risk_manager.py`,
+`engine/strategies/mean_reversion.py`) runs as **pure Python** — there is no
+Cython build step. The old hand-written `.pyx` ports drifted out of sync with
+the maintained `.py` files and, once compiled, the resulting `.so` shadowed the
+good `.py` and crashed callers (`RiskManager __cinit__() got an unexpected
+keyword argument 'max_drawdown_pct'`). They were removed.
 
 ```bash
-# ARM64-safe flags: -O2, -ffast-math, -funroll-loops (no -march=native)
-python setup_cython.py build_ext --inplace
+# Confirm the pure-Python modules are what's imported (path ends in .py):
+python -c "import engine.risk_manager, engine.portfolio; \
+print(engine.risk_manager.__file__); print(engine.portfolio.__file__)"
 
-# Verify .so files were created
-ls engine/*.so
-ls engine/strategies/*.so
-
-# Check which modules use compiled extensions
-python -c "import engine.portfolio; print(engine.portfolio.__file__)"
+# If you ever see a signature/import error, a stale .so from an old checkout is
+# shadowing the .py. Remove it (setup_cython.py also does this for you):
+rm -f engine/*.so engine/strategies/*.so
+python setup_cython.py            # no-op compile; cleans stale .so
 ```
 
 ---
@@ -430,7 +437,7 @@ chmod +x ~/.solc-arm/solc-0.8.20
 | uvicorn[standard] | Disabled | plain uvicorn (no uvloop dep) |
 | playwright / browser | Unavailable | DL_SYSTEM quest automation skipped |
 | Docker | Unavailable | Use Python entry points directly |
-| Cython hot-paths | Available | ARM64-safe -O2 flags |
+| Engine modules | Pure Python | no Cython build (portfolio / risk_manager / mean_reversion) |
 | Solidity compiler | Available | 4-layer fallback (works offline) |
 | Web3 / flash loans | Full support | All 26 nexus_arb algorithms work |
 | SSH server | Available | `bash termux-ssh.sh setup` |
@@ -470,7 +477,7 @@ python -m venv venv && source venv/bin/activate
 # Out of disk space
 df -h $PREFIX                       # check remaining space
 rm -rf build/ __pycache__ .pytest_cache
-find . -name "*.so" -newer setup_cython.py -delete   # drop rebuildable .so files
+rm -f engine/*.so engine/strategies/*.so             # drop stale compiled engine modules
 
 # "Could not resolve host" / RPC calls fail (mobile data, DNS, or Alchemy down)
 ping -c1 8.8.8.8                    # confirm you have any connectivity

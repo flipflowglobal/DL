@@ -62,7 +62,7 @@ The setup script performs:
 2. Verifies Python 3.10+
 3. Installs Python dependencies from `requirements-termux.txt`
 4. Optionally tests the Solidity compiler
-5. Optionally compiles Cython hot-path modules
+5. Cleans up any stale compiled engine `.so` (the engine runs as pure Python)
 6. Creates required directories (`vault/`, `logs/`, `build/solidity/`)
 7. Copies `.env.example` → `.env`
 8. Runs wallet setup if no wallet exists
@@ -177,15 +177,14 @@ python compiler.py --compile-only
 ### NexusFlashReceiver (production multi-DEX)
 
 The production-grade contract at `contracts/NexusFlashReceiver.sol` supports
-Uniswap V3, Curve, Balancer, and Camelot. To compile it using the build system:
+Uniswap V3, Curve, Balancer, and Camelot. Compile it with `compiler.py`:
 
 ```bash
-# Full build (Cython + Rust + Solidity)
-python build.py --sol
+python compiler.py --contract NexusFlashReceiver --compile-only
 
 # Output:
-#   build/solidity/FlashLoanArbitrage.abi
-#   build/solidity/FlashLoanArbitrage.bin
+#   build/solidity/NexusFlashReceiver.abi.json
+#   build/solidity/NexusFlashReceiver.bin
 ```
 
 ### Using solc directly (Layer 2 manual)

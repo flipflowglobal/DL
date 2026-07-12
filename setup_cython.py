@@ -1,154 +1,101 @@
 #!/usr/bin/env python3
 """
-setup_cython.py — Cython compilation build script for AUREON hot-path modules.
+setup_cython.py — engine build helper (currently a self-healing no-op).
 
-Usage:
-    python setup_cython.py build_ext --inplace   # compile .pyx → .so in place
-    python setup_cython.py build_ext             # compile into build/ directory
+Background
+──────────
+The engine's hot-path modules (engine/portfolio.py, engine/risk_manager.py,
+engine/strategies/mean_reversion.py) used to ship alongside hand-written
+Cython reimplementations (portfolio.pyx, risk_manager.pyx,
+mean_reversion.pyx). Compiling those produced `.so` files that Python's
+import system loads *in preference to* the `.py` files.
 
-After compilation the .so files sit next to the .py stubs; Python's import
-system automatically picks the compiled extension over the pure-Python fallback.
+The problem: the `.py` files kept gaining features (equity-curve tracking,
+drawdown/CVaR circuit breakers, OU/AR(1) half-life, performance metrics) but
+the `.pyx` hand-ports were never kept in sync. Once compiled, the stale `.so`
+shadowed the good `.py` and crashed callers with errors like:
 
-Compiler flags (GCC/Clang):
-    -O3            Maximum optimisation
-    -march=native  Use all CPU instruction extensions available on this machine
-    -ffast-math    Aggressive float optimisation (no NaN/Inf handling overhead)
-    -funroll-loops Loop unrolling for tight inner loops
-    -fno-wrapv     Assume no signed-integer overflow (enables more opts)
-    -DNPY_NO_DEPRECATED_API  Silence NumPy deprecation noise
+    TypeError: __cinit__() got an unexpected keyword argument 'max_drawdown_pct'
+
+These modules are not real hot loops — they're called a handful of times per
+~30 s trading cycle, while the genuinely heavy math (Bellman-Ford, GARCH,
+Kelly, Kalman, …) lives in nexus_arb/ as pure Python + numpy and was never
+Cython-compiled. So the `.pyx` layer bought no meaningful speed while being a
+correctness landmine. The `.pyx` files have been removed; the engine now runs
+as pure Python everywhere.
+
+What this script does now
+─────────────────────────
+Running it is safe and idempotent. It *removes* any stale compiled engine
+extensions left over from an older checkout so the maintained `.py` modules
+are the ones imported. If in future someone adds `.pyx` sources that are kept
+in sync, populate EXTENSIONS below and normal compilation resumes.
+
+    python setup_cython.py build_ext --inplace   # cleans stale .so, then no-op
+    python setup_cython.py                        # same
 """
 
+import glob
 import os
 import sys
-from setuptools import setup, Extension
 
+REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 
-def _is_termux() -> bool:
-    """Return True when running inside Android Termux."""
-    return (
-        "TERMUX_VERSION" in os.environ
-        or "ANDROID_ROOT" in os.environ
-        or os.path.isdir("/data/data/com.termux")
-    )
+# ── Compiled extensions ───────────────────────────────────────────────────────
+# Intentionally empty — the engine runs as pure Python (see module docstring).
+# To re-enable Cython, add Extension(...) entries here AND ship matching, in-sync
+# .pyx sources, then guard against .py/.pyx drift.
+EXTENSIONS: list = []
 
-try:
-    from Cython.Build import cythonize
-    from Cython.Compiler import Options as CythonOptions
-except ImportError:
-    print("[ERROR] Cython is not installed.  Run: pip install cython")
-    sys.exit(1)
-
-# ── Cython compiler directives ────────────────────────────────────────────────
-# These apply globally to every .pyx file; individual files may override them
-# with their own file-level directives.
-DIRECTIVES = {
-    "language_level":    "3",
-    "boundscheck":       False,   # no index range checking
-    "wraparound":        False,   # no negative-index support
-    "cdivision":         True,    # C-style integer division (no ZeroDivisionError)
-    "nonecheck":         False,   # no None-attribute checks
-    "initializedcheck":  False,   # no memoryview initialisation checks
-    "overflowcheck":     False,   # no arithmetic overflow checks
-    "infer_types":       True,    # infer C types from context
-    "emit_code_comments": True,   # embed C-level comments in generated code
-    "profile":           False,   # profiling disabled in production
-    "linetrace":         False,   # line-tracing disabled
-}
-
-# ── Platform compiler flags ───────────────────────────────────────────────────
-if sys.platform == "win32":
-    # MSVC flags
-    _COMPILE = ["/O2", "/fp:fast", "/arch:AVX2"]
-    _LINK    = []
-elif _is_termux():
-    # Android Termux / ARM64 — skip -march=native (bionic libc may not expose
-    # every CPU extension the flag would assume); -O2 is safe across all ARMs.
-    _COMPILE = [
-        "-O2",
-        "-ffast-math",
-        "-funroll-loops",
-        "-fno-wrapv",
-        "-fomit-frame-pointer",
-        "-DNPY_NO_DEPRECATED_API=NPY_1_7_API_VERSION",
-    ]
-    _LINK = ["-O2"]
-else:
-    # GCC / Clang flags (Linux desktop / macOS / WSL)
-    _COMPILE = [
-        "-O3",
-        "-march=native",
-        "-ffast-math",
-        "-funroll-loops",
-        "-fno-wrapv",
-        "-fomit-frame-pointer",
-        "-DNPY_NO_DEPRECATED_API=NPY_1_7_API_VERSION",
-    ]
-    _LINK = ["-O3"]
-
-# ── Extension definitions ─────────────────────────────────────────────────────
-extensions = [
-    # Portfolio — buy/sell/summary tight loops
-    Extension(
-        name                 = "engine.portfolio",
-        sources              = ["engine/portfolio.pyx"],
-        extra_compile_args   = _COMPILE,
-        extra_link_args      = _LINK,
-        language             = "c",
-    ),
-
-    # RiskManager — can_trade() / record_trade() per cycle
-    Extension(
-        name                 = "engine.risk_manager",
-        sources              = ["engine/risk_manager.pyx"],
-        extra_compile_args   = _COMPILE,
-        extra_link_args      = _LINK,
-        language             = "c",
-    ),
-
-    # MeanReversionStrategy — C ring-buffer rolling mean
-    Extension(
-        name                 = "engine.strategies.mean_reversion",
-        sources              = ["engine/strategies/mean_reversion.pyx"],
-        extra_compile_args   = _COMPILE,
-        extra_link_args      = _LINK,
-        language             = "c",
-    ),
+# Directories whose stale compiled artifacts must be cleaned so they don't
+# shadow the maintained pure-Python modules of the same name.
+_STALE_SO_GLOBS = [
+    "engine/*.so",
+    "engine/strategies/*.so",
+    # Cython by-products from older builds
+    "engine/portfolio.c",
+    "engine/risk_manager.c",
+    "engine/strategies/mean_reversion.c",
+    "engine/*.html",
+    "engine/strategies/*.html",
 ]
 
-# ── Build ─────────────────────────────────────────────────────────────────────
-# NOTE: cythonize() with nthreads>1 spawns worker processes. Python 3.14 changed
-# the default multiprocessing start method to 'forkserver', which re-imports this
-# module in each child — so this whole block MUST sit under `if __name__ ==
-# "__main__"`, otherwise the re-import re-triggers the spawn and raises
-# `RuntimeError: An attempt has been made to start a new process before the
-# current process has finished its bootstrapping phase`.
-def _nthreads() -> int:
-    # On Android/Termux, forkserver's socket handshake is unreliable and errors
-    # with `ConnectionResetError: [Errno 104] Connection reset by peer`. Only 3
-    # files are compiled, so serial (nthreads=1, no subprocesses at all) is both
-    # safe and fast. Desktops keep parallel compilation.
-    if _is_termux():
-        return 1
-    return os.cpu_count() or 1
+
+def _remove_stale_artifacts() -> int:
+    """Delete stale compiled extensions / Cython by-products. Returns count."""
+    removed = 0
+    for pattern in _STALE_SO_GLOBS:
+        for path in glob.glob(os.path.join(REPO_ROOT, pattern)):
+            try:
+                os.remove(path)
+                print(f"  removed stale artifact: {os.path.relpath(path, REPO_ROOT)}")
+                removed += 1
+            except OSError as exc:
+                print(f"  [warn] could not remove {path}: {exc}", file=sys.stderr)
+    return removed
 
 
 def main() -> None:
-    # Generate annotated engine/*.html reports (compiled-to-C vs Python coverage).
-    CythonOptions.annotate = True
+    if not EXTENSIONS:
+        print("[setup_cython] Engine runs as pure Python — nothing to compile.")
+        n = _remove_stale_artifacts()
+        if n:
+            print(f"[setup_cython] Cleaned {n} stale artifact(s); pure-Python "
+                  "engine modules will now be imported.")
+        else:
+            print("[setup_cython] No stale artifacts found — already clean.")
+        return
+
+    # Future path: real, in-sync .pyx sources present.
+    from setuptools import setup
+    from Cython.Build import cythonize
 
     setup(
         name        = "aureon_engine",
         version     = "1.0.0",
         description = "AUREON compiled trading engine extensions",
-        ext_modules = cythonize(
-            extensions,
-            compiler_directives = DIRECTIVES,
-            annotate            = True,
-            nthreads            = _nthreads(),
-            force               = False,                  # skip unchanged files
-            quiet               = False,
-        ),
-        zip_safe = False,
+        ext_modules = cythonize(EXTENSIONS, nthreads=1, quiet=False),
+        zip_safe    = False,
     )
 
 
