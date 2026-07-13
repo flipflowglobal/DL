@@ -31,6 +31,7 @@ except ImportError:
 
 try:
     from solders.keypair import Keypair
+    # pyrefly: ignore [missing-import]
     from solana.rpc.api import Client as SolanaClient
     _SOLANA = True
 except ImportError:
