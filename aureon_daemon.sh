@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 # ------------------------------------------------------
 # AUREON + ONTHEDL DAEMON START SCRIPT
 # Fully detached background server with logging
@@ -14,11 +15,11 @@ pip install --upgrade pip
 
 # 3️⃣ Install required dependencies
 echo "Installing required Python packages..."
-pip install --upgrade fastapi uvicorn[standard] aiosqlite pydantic web3 solders requests
+pip install --upgrade fastapi uvicorn[standard] aiosqlite pydantic web3 solders requests python-dotenv
 
 # 4️⃣ Kill any process using port 8010
 echo "Checking for existing processes on port 8010..."
-PID=$(lsof -ti:8010)
+PID=$(lsof -ti:8010 || true)
 if [ ! -z "$PID" ]; then
     echo "Killing process $PID on port 8010..."
     kill -9 $PID
@@ -49,22 +50,29 @@ fi
 # 8️⃣ Test Base44 connection
 echo "Testing Base44 API connection..."
 python3 - <<EOF
-import requests, json
+import os
+import requests
+import json
+from dotenv import load_dotenv
 
-BASE44_API_KEY = "ba6a4c79de1847d0ad9aaec5eeac9b01"
-BASE44_API_URL = "https://api.base44.com"
-AGENT_ID = "YOUR_AGENT_ID"  # Replace with your Aureon + OnTheDL agent ID
+load_dotenv(".env")
+BASE44_API_KEY = os.getenv("BASE44_API_KEY", "")
+BASE44_API_URL = os.getenv("BASE44_API_URL", "https://api.base44.com")
+AGENT_ID = os.getenv("AGENT_ID", "YOUR_AGENT_ID")
 
 headers = {
     "Authorization": f"Bearer {BASE44_API_KEY}",
     "Content-Type": "application/json"
 }
 
-try:
-    response = requests.get(f"{BASE44_API_URL}/ping", headers=headers)
-    print("Base44 connection status:", response.status_code)
-except Exception as e:
-    print("Error connecting to Base44:", e)
+if not BASE44_API_KEY:
+    print("Warning: BASE44_API_KEY is not configured in .env or environment")
+else:
+    try:
+        response = requests.get(f"{BASE44_API_URL}/ping", headers=headers)
+        print("Base44 connection status:", response.status_code)
+    except Exception as e:
+        print("Error connecting to Base44:", e)
 EOF
 
 echo "Daemon startup script completed. Logs at $LOGFILE"

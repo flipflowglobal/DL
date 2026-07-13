@@ -75,10 +75,10 @@ class CreateAgentRequest(BaseModel):
     strategy:        Strategy = Field(Strategy.ARB,   description="Trading strategy")
     chain:           Chain    = Field(Chain.ETHEREUM,  description="Target blockchain")
     token:           Token    = Field(Token.ETH,       description="Primary token to trade")
-    initial_capital: float   = Field(10_000.0,        description="Starting capital in USD")
-    trade_size_eth:  float   = Field(0.05,            description="Max trade size (ETH per cycle)")
-    min_profit_usd:  float   = Field(2.0,             description="Min estimated profit to trade")
-    scan_interval:   int     = Field(30,              description="Seconds between cycles")
+    initial_capital: float   = Field(10_000.0,        ge=0, description="Starting capital in USD")
+    trade_size_eth:  float   = Field(0.05,            gt=0, le=100, description="Max trade size (ETH per cycle)")
+    min_profit_usd:  float   = Field(2.0,             ge=0, description="Min estimated profit to trade")
+    scan_interval:   int     = Field(30,              gt=0, le=3600, description="Seconds between cycles")
     dry_run:         bool    = Field(True,             description="Dry run — no real transactions")
     private_key:     Optional[str] = Field(None,      description="Hex private key; auto-generated if omitted")
     rpc_url:         Optional[str] = Field(None,      description="Override RPC URL")
@@ -194,7 +194,7 @@ async def root() -> dict:
     return {
         "system": "AUREON",
         "status": "running",
-        "version": "2.0",
+        "version": "3.0",
         "agents_active": registry.count(),
     }
 
@@ -203,9 +203,18 @@ async def root() -> dict:
 async def health() -> dict:
     """
     Liveness probe — 200 if the server is up.
-    Includes watchdog overall state when available.
+    Reports dependency health: database, watchdog, hotswap, price feed.
     """
     result: dict = {"status": "ok", "version": "3.0"}
+
+    # Database health
+    try:
+        await memory.init_db()
+        result["database"] = "ok"
+    except Exception as exc:
+        result["database"] = f"error: {exc}"
+
+    # Watchdog state
     if _WATCHDOG_AVAILABLE and _watchdog_kernel and _watchdog_kernel._started:
         snap = _watchdog_kernel.health_snapshot()
         mind = snap.get("mind", {})
@@ -215,6 +224,20 @@ async def health() -> dict:
             "criticals":      snap.get("critical_events", 0),
             "heals":          snap.get("heals_performed", 0),
         }
+    else:
+        result["watchdog"] = {"state": "unavailable"}
+
+    # Hotswap state
+    result["hotswap"] = "online" if (_HOTSWAP_AVAILABLE and _hotswap_ctl) else "unavailable"
+
+    # Price feed health (quick check)
+    try:
+        from engine.price_cache import price_cache
+        cached_price = price_cache.peek()
+        result["price_feed"] = "cached" if cached_price is not None else "cold_start"
+    except Exception:
+        result["price_feed"] = "unavailable"
+
     return result
 
 

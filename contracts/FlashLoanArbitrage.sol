@@ -99,6 +99,35 @@ abstract contract ReentrancyGuard {
     }
 }
 
+// ── SafeERC20 (vendored — handles non-standard tokens like USDT) ─────────────
+
+library SafeERC20Lib {
+    function safeTransfer(IERC20 token, address to, uint256 amount) internal {
+        _callOptionalReturn(token, abi.encodeWithSelector(IERC20.transfer.selector, to, amount));
+    }
+
+    function forceApprove(IERC20 token, address spender, uint256 amount) internal {
+        bytes memory approveCall = abi.encodeWithSelector(IERC20.approve.selector, spender, amount);
+        if (!_callOptionalReturnBool(token, approveCall)) {
+            _callOptionalReturn(token, abi.encodeWithSelector(IERC20.approve.selector, spender, 0));
+            _callOptionalReturn(token, approveCall);
+        }
+    }
+
+    function _callOptionalReturn(IERC20 token, bytes memory data) private {
+        (bool success, bytes memory returndata) = address(token).call(data);
+        require(success, "SafeERC20Lib: call failed");
+        if (returndata.length > 0) {
+            require(abi.decode(returndata, (bool)), "SafeERC20Lib: operation did not succeed");
+        }
+    }
+
+    function _callOptionalReturnBool(IERC20 token, bytes memory data) private returns (bool) {
+        (bool success, bytes memory returndata) = address(token).call(data);
+        return success && (returndata.length == 0 || abi.decode(returndata, (bool)));
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  FlashLoanArbitrage
 //
@@ -115,13 +144,15 @@ abstract contract ReentrancyGuard {
 //
 //  Safety:
 //    - onlyOwner and onlyPool guards
-//    - nonReentrant on executeOperation to prevent reentrancy via token hooks
+//    - nonReentrant on executeOperation AND withdrawals
+//    - SafeERC20Lib for non-standard token handling (USDT, etc.)
 //    - minProfit check before completing the arb
 //    - DRY_RUN flag kept server-side; this contract is never deployed unless
 //      DRY_RUN=false and the operator explicitly calls initiate()
 // ─────────────────────────────────────────────────────────────────────────────
 
 contract FlashLoanArbitrage is IFlashLoanSimpleReceiver, ReentrancyGuard {
+    using SafeERC20Lib for IERC20;
 
     // ── Constants ─────────────────────────────────────────────────────────────
 
@@ -228,7 +259,7 @@ contract FlashLoanArbitrage is IFlashLoanSimpleReceiver, ReentrancyGuard {
 
         // ── Repay Aave ────────────────────────────────────────────────────────
 
-        IERC20(WETH).approve(pool, repayAmount);
+        IERC20(WETH).forceApprove(pool, repayAmount);
         // Aave pulls repayAmount from this contract; remaining profit stays here
 
         emit ArbitrageExecuted(asset, amount, repayAmount, profit, direction);
@@ -270,15 +301,15 @@ contract FlashLoanArbitrage is IFlashLoanSimpleReceiver, ReentrancyGuard {
     }
 
     /// Withdraw any token (WETH profit or stuck tokens) to owner.
-    function withdraw(address token) external onlyOwner {
+    function withdraw(address token) external onlyOwner nonReentrant {
         uint256 bal = IERC20(token).balanceOf(address(this));
         require(bal > 0, "FLA: nothing to withdraw");
-        IERC20(token).transfer(owner, bal);
+        IERC20(token).safeTransfer(owner, bal);
         emit ProfitWithdrawn(owner, bal, token);
     }
 
     /// Convenience: withdraw ETH if any was mistakenly sent.
-    function withdrawEth() external onlyOwner {
+    function withdrawEth() external onlyOwner nonReentrant {
         uint256 bal = address(this).balance;
         require(bal > 0, "FLA: no ETH");
         (bool success, ) = payable(owner).call{value: bal}("");
@@ -292,7 +323,7 @@ contract FlashLoanArbitrage is IFlashLoanSimpleReceiver, ReentrancyGuard {
         uint256 amountOutMin,
         uint256 deadline
     ) internal returns (uint256 amountOut) {
-        IERC20(WETH).approve(UNI_ROUTER, amountIn);
+        IERC20(WETH).forceApprove(UNI_ROUTER, amountIn);
         ISwapRouter.ExactInputSingleParams memory p = ISwapRouter.ExactInputSingleParams({
             tokenIn:           WETH,
             tokenOut:          USDC,
@@ -311,7 +342,7 @@ contract FlashLoanArbitrage is IFlashLoanSimpleReceiver, ReentrancyGuard {
         uint256 amountOutMin,
         uint256 deadline
     ) internal returns (uint256 amountOut) {
-        IERC20(USDC).approve(UNI_ROUTER, amountIn);
+        IERC20(USDC).forceApprove(UNI_ROUTER, amountIn);
         ISwapRouter.ExactInputSingleParams memory p = ISwapRouter.ExactInputSingleParams({
             tokenIn:           USDC,
             tokenOut:          WETH,
@@ -330,7 +361,7 @@ contract FlashLoanArbitrage is IFlashLoanSimpleReceiver, ReentrancyGuard {
         uint256 amountOutMin,
         uint256 deadline
     ) internal returns (uint256 amountOut) {
-        IERC20(WETH).approve(SUSHI_ROUTER, amountIn);
+        IERC20(WETH).forceApprove(SUSHI_ROUTER, amountIn);
         address[] memory path = new address[](2);
         path[0] = WETH;
         path[1] = USDC;
@@ -344,7 +375,7 @@ contract FlashLoanArbitrage is IFlashLoanSimpleReceiver, ReentrancyGuard {
         uint256 amountOutMin,
         uint256 deadline
     ) internal returns (uint256 amountOut) {
-        IERC20(USDC).approve(SUSHI_ROUTER, amountIn);
+        IERC20(USDC).forceApprove(SUSHI_ROUTER, amountIn);
         address[] memory path = new address[](2);
         path[0] = USDC;
         path[1] = WETH;

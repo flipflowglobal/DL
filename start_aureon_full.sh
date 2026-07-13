@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 # -----------------------------
 # Start Aureon + OnTheDL Full Stack
 # -----------------------------

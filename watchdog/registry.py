@@ -27,13 +27,18 @@ _REPO_ROOT = Path(__file__).parent.parent
 _SKIP_DIRS = frozenset({
     ".git", "__pycache__", ".venv", "venv", "env",
     "node_modules", ".mypy_cache", ".pytest_cache",
-    "dist", "build", "site-packages",
+    "dist", "build", "site-packages", ".opencode",
 })
 
 _SKIP_FILES = frozenset({
     # Generated / compiled
     "*.pyc", "*.pyo",
 })
+
+# Filename prefixes that should NOT be monitored as FileAgents.
+# These scripts run code at module level (setup(), sys.exit()) which is
+# unsafe to import periodically.
+_SKIP_PREFIXES = ("setup_", "build", "test_", "conftest")
 
 
 def _should_skip(path: Path, repo_root: Path) -> bool:
@@ -45,12 +50,17 @@ def _should_skip(path: Path, repo_root: Path) -> bool:
 def discover_python_files(repo_root: Path = _REPO_ROOT) -> List[Path]:
     """
     Recursively find all .py files under *repo_root*, excluding
-    virtual-env and cache directories.
+    virtual-env, cache directories, and scripts that run code at
+    module level (setup_*, build*, test_*, conftest*).
     """
     found: List[Path] = []
     for p in sorted(repo_root.rglob("*.py")):
-        if not _should_skip(p, repo_root):
-            found.append(p)
+        if _should_skip(p, repo_root):
+            continue
+        # Skip setup/build/test scripts that execute at import time
+        if p.name.lower().startswith(_SKIP_PREFIXES):
+            continue
+        found.append(p)
     logger.info("Discovered %d Python files under %s", len(found), repo_root)
     return found
 

@@ -209,6 +209,7 @@ class TradingAgent:
         self._position_eth = 0.0
         self._peak_capital = config.initial_capital
         self._prev_price   = 0.0
+        self._price_is_fallback = False
 
         # ── Metrics ───────────────────────────────────────────────────────────
         self.cycle_count   = 0
@@ -317,10 +318,10 @@ class TradingAgent:
                 "min_profit_usd":  self.config.min_profit_usd,
                 "scan_interval":   self.config.scan_interval,
                 "dry_run":         self.config.dry_run,
-                "private_key":     self.config.private_key or self.wallet["private_key"],
+                "private_key":     "***REDACTED***",
                 "rpc_url":         self.config.rpc_url,
             },
-            "wallet":         self.wallet,
+            "wallet":         {k: v for k, v in self.wallet.items() if k != "private_key"},
             "capital":        self._capital,
             "position_eth":   self._position_eth,
             "peak_capital":   self._peak_capital,
@@ -358,6 +359,17 @@ class TradingAgent:
         if self._prev_price == 0.0:
             self._prev_price = price
             return {"status": "init", "price": price}
+
+        # Skip trading when using fallback price to prevent false signals
+        if self._price_is_fallback:
+            return {
+                "status":   "skipped",
+                "cycle":    self.cycle_count,
+                "price":    round(price, 2),
+                "action":   "HOLD (fallback price — no trade)",
+                "pnl_step": 0.0,
+                "capital":  round(self._capital, 2),
+            }
 
         strategy = self.config.strategy
         action   = "HOLD"
@@ -580,19 +592,39 @@ class TradingAgent:
 
     async def _get_price(self) -> float:
         """
-        Fetch token price. Tries CoinGecko in an executor and, if unavailable,
-        falls back to a static per-token default price.
+        Fetch token price. Tries CoinGecko via shared PriceCache (rate-limited)
+        and falls back to last-known price, then static defaults.
+
+        Returns 0.0 if both sources fail (caller should skip cycle).
+        The price_is_fallback flag indicates whether the returned price is real.
         """
-        # Try CoinGecko (non-blocking via executor)
+        # Try CoinGecko via shared PriceCache (respects TTL, avoids rate-limit)
+        try:
+            from engine.price_cache import price_cache
+            cached = price_cache.peek()
+            if cached is not None and self.config.token == Token.ETH:
+                self._price_is_fallback = False
+                return cached
+        except ImportError:
+            pass
+
+        # Try CoinGecko direct fetch (non-blocking via executor)
         try:
             loop = asyncio.get_running_loop()
             price = await loop.run_in_executor(None, self._fetch_coingecko)
             if price:
+                self._price_is_fallback = False
                 return price
         except Exception as exc:
             logger.debug("CoinGecko price fetch failed: %s", exc)
 
-        # Static fallback per token
+        # Fallback: use cached last-known price if available, else static
+        if self._prev_price > 0:
+            logger.warning("Using last-known price %.2f as fallback", self._prev_price)
+            self._price_is_fallback = True
+            return self._prev_price
+
+        # Last resort: static per-token default (may generate false signals)
         fallbacks = {
             Token.ETH:   2000.0,
             Token.USDC:  1.0,
@@ -600,6 +632,7 @@ class TradingAgent:
             Token.ARB:   1.2,
             Token.MATIC: 0.9,
         }
+        self._price_is_fallback = True
         return fallbacks.get(self.config.token, 2000.0)
 
     def _fetch_coingecko(self) -> Optional[float]:

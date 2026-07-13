@@ -40,11 +40,16 @@ class _Config:
     # ── Trading parameters ────────────────────────────────────────────────────
     TRADE_SIZE_ETH:   float = float(os.getenv("TRADE_SIZE_ETH",   "0.05"))
     SCAN_INTERVAL:    int   = int(os.getenv("SCAN_INTERVAL",      "30"))
-    MIN_PROFIT_USD:   float = float(os.getenv("MIN_PROFIT_USD",   "2.0"))
+    MIN_PROFIT_USD:   float = float(os.getenv("MIN_PROFIT_USD",   "0.01"))  # as low as 1 cent
     GAS_BUDGET_USD:   float = float(os.getenv("GAS_BUDGET_USD",   "5.0"))
     INITIAL_USD:      float = float(os.getenv("INITIAL_USD",      "10000"))
     MAX_DAILY_TRADES: int   = int(os.getenv("MAX_DAILY_TRADES",   "20"))
     MAX_POSITION_USD: float = float(os.getenv("MAX_POSITION_USD", "2000"))
+
+    # ── Flash loan parameters ──────────────────────────────────────────────────
+    FLASH_LOAN_AMOUNT_ETH: float = float(os.getenv("FLASH_LOAN_AMOUNT_ETH", "1.0"))
+    FLASH_LOAN_MIN_USD:    float = float(os.getenv("FLASH_LOAN_MIN_USD",    "50000"))   # $50,000 minimum
+    FLASH_LOAN_MAX_USD:    float = float(os.getenv("FLASH_LOAN_MAX_USD",    "500000000"))  # $500M maximum
 
     # ── Strategy ──────────────────────────────────────────────────────────────
     STRATEGY_WINDOW:    int   = int(os.getenv("STRATEGY_WINDOW",    "12"))
@@ -111,6 +116,41 @@ class _Config:
             raise ValueError(
                 "PROFIT_WALLET must be set in .env before deploying flash-loan contracts."
             )
+
+    def validate_flash_loan_amount(self, amount_usd: float) -> None:
+        """
+        Raise ValueError if the flash loan amount is outside allowed bounds.
+
+        Args:
+            amount_usd: Flash loan amount in USD equivalent.
+
+        Bounds:
+            Minimum: $50,000 (FLASH_LOAN_MIN_USD)
+            Maximum: $500,000,000 (FLASH_LOAN_MAX_USD)
+        """
+        if amount_usd < self.FLASH_LOAN_MIN_USD:
+            raise ValueError(
+                f"Flash loan amount ${amount_usd:,.2f} is below minimum "
+                f"${self.FLASH_LOAN_MIN_USD:,.2f}. "
+                f"Aave V3 requires at least $50,000 equivalent."
+            )
+        if amount_usd > self.FLASH_LOAN_MAX_USD:
+            raise ValueError(
+                f"Flash loan amount ${amount_usd:,.2f} exceeds maximum "
+                f"${self.FLASH_LOAN_MAX_USD:,.2f}."
+            )
+
+    def flash_loan_amount_eth(self, eth_price: float) -> float:
+        """
+        Convert FLASH_LOAN_AMOUNT_ETH to USD equivalent.
+
+        Args:
+            eth_price: Current ETH/USD price.
+
+        Returns:
+            Flash loan amount in USD.
+        """
+        return self.FLASH_LOAN_AMOUNT_ETH * eth_price
 
 
 cfg = _Config()
