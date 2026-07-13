@@ -20,6 +20,8 @@ from typing import Optional
 
 from web3 import Web3
 
+from engine.mainnet.rpc_retry import rpc_retry
+
 logger = logging.getLogger("aureon.sushiswap")
 
 SUSHI_ROUTER = "0xd9e1cE17f2641f24aE83637ab66a2cca9C378B9F"
@@ -68,13 +70,16 @@ class SushiSwap:
     def get_eth_price_usdc(self) -> Optional[float]:
         """
         Return ETH/USD price from the SushiSwap WETH→USDC pair.
-        Simulates selling 1 WETH and reads the USDC output.
+        Simulates selling 1 WETH and reads the USDC output. Retried with
+        exponential backoff on transient RPC errors before giving up.
         """
-        try:
-            amounts = self.router.functions.getAmountsOut(
+        def _quote() -> list:
+            return self.router.functions.getAmountsOut(
                 _ONE_ETH_WEI,
                 [self._weth, self._usdc],
             ).call()
+        try:
+            amounts = rpc_retry()(_quote)()
             return amounts[1] / 1e6    # USDC has 6 decimals
         except Exception as exc:
             logger.warning("Price quote failed: %s", exc)
@@ -84,11 +89,13 @@ class SushiSwap:
         self, amount_in_wei: int, path: list
     ) -> Optional[list]:
         """Generic getAmountsOut for any token path."""
-        try:
+        def _quote() -> list:
             checksummed = [Web3.to_checksum_address(t) for t in path]
             return self.router.functions.getAmountsOut(
                 amount_in_wei, checksummed
             ).call()
+        try:
+            return rpc_retry()(_quote)()
         except Exception as exc:
             logger.warning("getAmountsOut failed: %s", exc)
             return None

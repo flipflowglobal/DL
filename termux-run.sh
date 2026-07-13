@@ -1,7 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # ─────────────────────────────────────────────────────────────────────────────
-# AUREON — Termux Quick-Launch Menu
-# Branch: termux/android-build
+# D.L Platform — Flashloans Redline Quick-Launch Menu
 #
 # Usage:
 #   bash termux-run.sh           # interactive menu
@@ -57,9 +56,9 @@ CHAIN_DISP="Chain ${CHAIN_ID:-1}"
 # ── Banner ────────────────────────────────────────────────────────────────────
 show_banner() {
     echo
-    echo -e "${CYAN}${BOLD}  ╔══════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${CYAN}${BOLD}  ║      AUREON  —  Termux Quick-Launcher                    ║${NC}"
-    echo -e "${CYAN}${BOLD}  ╚══════════════════════════════════════════════════════════╝${NC}"
+    echo -e "${RED}${BOLD}  ╔══════════════════════════════════════════════════════════╗${NC}"
+    echo -e "${RED}${BOLD}  ║     D.L  —  Flashloans Redline Quick-Launcher            ║${NC}"
+    echo -e "${RED}${BOLD}  ╚══════════════════════════════════════════════════════════╝${NC}"
     echo
     echo -e "  Wallet   : ${WALLET_DISP}"
     echo -e "  Network  : ${CHAIN_DISP}"
@@ -76,7 +75,7 @@ show_banner() {
     echo -e "  ${BOLD}│${NC}  5  WatchdogKernel (174-agent system)                 ${BOLD}│${NC}"
     echo -e "  ${BOLD}│${NC}  6  Deploy Solidity contract (compiler.py)             ${BOLD}│${NC}"
     echo -e "  ${BOLD}│${NC}  7  Compile Solidity only (no deploy)                 ${BOLD}│${NC}"
-    echo -e "  ${BOLD}│${NC}  8  Run test suite                                     ${BOLD}│${NC}"
+    echo -e "  ${BOLD}│${NC}  8  Run test suite / smoke test                        ${BOLD}│${NC}"
     echo -e "  ${BOLD}│${NC}  9  System status check                                ${BOLD}│${NC}"
     echo -e "  ${BOLD}│${NC} 10  Check balance (check_balance.py)                   ${BOLD}│${NC}"
     echo -e "  ${BOLD}│${NC} 11  Nexus arb engine (Bellman-Ford, GARCH, Kelly)      ${BOLD}│${NC}"
@@ -124,8 +123,13 @@ run_action() {
             "$PYTHON" compiler.py --compile-only
             ;;
         8|test)
-            info "Running test suite …"
-            "$PYTHON" -m pytest --tb=short -q
+            if [[ -d tests ]]; then
+                info "Running test suite …"
+                "$PYTHON" -m pytest --tb=short -q
+            else
+                info "No tests/ directory in this checkout — running smoke test …"
+                "$PYTHON" scripts/smoke_test.py
+            fi
             ;;
         9|status)
             info "System status:"

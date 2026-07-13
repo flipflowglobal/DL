@@ -113,9 +113,9 @@ def _has_private_key() -> bool:
 
 def _banner() -> None:
     print()
-    print(_c("  ╔══════════════════════════════════════════════════════════════╗", _CYAN))
-    print(_c("  ║         AUREON Flash Loan Terminal  —  Local Host           ║", _CYAN))
-    print(_c("  ╚══════════════════════════════════════════════════════════════╝", _CYAN))
+    print(_c("  ╔══════════════════════════════════════════════════════════════╗", _RED))
+    print(_c("  ║   D.L Platform Flashloans Redline  —  Termux / Local Host   ║", _RED))
+    print(_c("  ╚══════════════════════════════════════════════════════════════╝", _RED))
     print()
     print(f"  {_c('Wallet', _BOLD)}   : {_load_wallet_address()}")
     print(f"  {_c('Network', _BOLD)}  : {_chain_name()}")
@@ -180,6 +180,15 @@ class FlashLoanTerminal:
         receiver = os.getenv("FLASH_RECEIVER_ADDRESS")
 
         if not rpc or not pk or not receiver:
+            return
+
+        from config import is_placeholder_key
+        if is_placeholder_key(pk):
+            print(
+                f"  {_c('[!]', _YELLOW)} PRIVATE_KEY is a publicly-known test key "
+                "(Hardhat/Anvil default or all-zero/all-f placeholder) — refusing "
+                "to initialise the live executor. Run setup_wallet.py for a real wallet."
+            )
             return
 
         try:
@@ -590,7 +599,7 @@ def interactive(terminal: FlashLoanTerminal) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="AUREON Flash Loan Terminal — interactive flash loan system",
+        description="D.L Platform Flashloans Redline — interactive flash loan system",
     )
     parser.add_argument(
         "--scan", action="store_true",

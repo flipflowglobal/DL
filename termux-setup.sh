@@ -1,7 +1,9 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # ─────────────────────────────────────────────────────────────────────────────
-# AUREON — Termux / Android Full Setup
-# Branch: termux/android-build
+# D.L Platform — Termux / Android Full Setup
+#
+# Run bash termux-dependencies.sh FIRST (system packages + heavy pip builds),
+# then this script (venv, engine cleanup, .env, wallet, smoke test).
 #
 # Usage:
 #   bash termux-setup.sh              # interactive (prompts for optional steps)
@@ -11,9 +13,9 @@
 #
 # Flags:
 #   -y / --yes          non-interactive: skip all optional prompts
-#   --skip-cython       skip Cython compilation
+#   --skip-cython       skip the engine cleanup step (stale-.so removal)
 #   --skip-solidity     skip Solidity compiler test
-#   --skip-tests        skip pytest at the end
+#   --skip-tests        skip the verification step at the end
 #   --venv PATH         virtual-env path (default: venv)
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
@@ -64,10 +66,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_ROOT"
 
 echo
-echo "  ╔════════════════════════════════════════════════════════╗"
-echo "  ║        AUREON  —  Termux / Android Build               ║"
-echo "  ║        Branch: termux/android-build                    ║"
-echo "  ╚════════════════════════════════════════════════════════╝"
+echo -e "  ${RED}${BOLD}╔══════════════════════════════════════════════════════════════╗${NC}"
+echo -e "  ${RED}${BOLD}║   D.L Platform  —  Termux / Android Full Setup               ║${NC}"
+echo -e "  ${RED}${BOLD}╚══════════════════════════════════════════════════════════════╝${NC}"
 echo
 
 # ── Step 1: System packages ───────────────────────────────────────────────────
@@ -96,7 +97,12 @@ info "Python $PY_VER — OK"
 step "Virtual environment ($VENV_PATH)"
 if [[ ! -d "$VENV_PATH" ]]; then
     info "Creating venv at $VENV_PATH …"
-    "$PYTHON" -m venv "$VENV_PATH" || die "venv creation failed. Try: pkg install python"
+    # --system-site-packages: reuse the heavy numpy build already installed by
+    # termux-dependencies.sh, and pkg-installed psutil, instead of rebuilding
+    # them from source inside an isolated venv (slow on-device).
+    "$PYTHON" -m venv --system-site-packages "$VENV_PATH" \
+        || "$PYTHON" -m venv "$VENV_PATH" \
+        || die "venv creation failed. Try: pkg install python"
 fi
 # shellcheck source=/dev/null
 source "$VENV_PATH/bin/activate"
@@ -113,8 +119,7 @@ step "pip + build tools"
     warn "pip upgrade blocked — using current version (this is fine on Termux)"
     "$PIP" install setuptools wheel --quiet 2>/dev/null || true
 }
-info "pip $(\"$PIP\" --version | awk '{print \$2}') — ready"
-info "pip $(pip --version | awk '{print $2}') — ready"
+info "pip $("$PIP" --version | awk '{print $2}') — ready"
 
 # ── Step 5: Python dependencies ───────────────────────────────────────────────
 step "Python dependencies"
@@ -125,18 +130,19 @@ info "Installing supplemental packages (numpy, aiohttp, rich) …"
 "$PIP" install "numpy>=1.24.0" "aiohttp>=3.9.0" "rich>=13.0.0" --quiet
 info "All Python dependencies installed"
 
-# ── Step 6: Cython hot-path modules ──────────────────────────────────────────
-step "Cython hot-path compilation"
+# ── Step 6: Engine modules (pure Python) ─────────────────────────────────────
+step "Engine modules"
 if [[ $SKIP_CYTHON -eq 1 ]]; then
     info "Skipped via --skip-cython flag"
-elif ask_y "Compile Cython modules? (~2 min, uses ARM64-safe -O2 flags)"; then
-    "$PIP" install "cython>=3.0.0" --quiet
-    info "Compiling engine/portfolio.pyx, risk_manager.pyx, mean_reversion.pyx …"
-    "$PYTHON" setup_cython.py build_ext --inplace \
-        && info "Cython extensions compiled — hot-paths active" \
-        || warn "Cython compilation failed — pure-Python fallbacks will be used (still fully functional)"
 else
-    info "Skipped — pure-Python fallbacks active"
+    # The engine runs as pure Python. setup_cython.py compiles nothing now; it
+    # only removes any stale compiled .so left by an older checkout — those
+    # shadow the maintained .py modules and cause signature/import errors
+    # (e.g. RiskManager __cinit__() got an unexpected keyword 'max_drawdown_pct').
+    # Fast and safe.
+    "$PYTHON" setup_cython.py \
+        && info "Engine ready (pure Python; cleaned stale compiled modules if any)" \
+        || warn "Engine cleanup hit an issue — pure-Python modules still work"
 fi
 
 # ── Step 7: Solidity compiler ─────────────────────────────────────────────────
@@ -199,22 +205,28 @@ else
     info "Existing wallet: $ADDR"
 fi
 
-# ── Step 12: Tests ────────────────────────────────────────────────────────────
-step "Smoke tests"
+# ── Step 12: Verification ─────────────────────────────────────────────────────
+step "Verification"
 if [[ $SKIP_TESTS -eq 1 ]]; then
     info "Skipped via --skip-tests flag"
-else
-    info "Running pytest …"
+elif [[ -d tests ]]; then
+    info "tests/ found — running pytest …"
     "$PYTHON" -m pytest --tb=short -q \
         && info "All tests passed" \
         || warn "Some tests failed — review output above. Most features still work."
+else
+    info "No tests/ directory in this checkout (removed to keep the Termux build"
+    info "lean) — running the dependency + module smoke test instead …"
+    "$PYTHON" scripts/smoke_test.py \
+        && info "Smoke test passed — all dependencies and modules import cleanly" \
+        || warn "Smoke test found issues — review output above, then re-run: python scripts/smoke_test.py"
 fi
 
 # ── Done ──────────────────────────────────────────────────────────────────────
 echo
-echo "  ╔════════════════════════════════════════════════════════╗"
-echo "  ║  Setup complete — AUREON ready on Android / Termux     ║"
-echo "  ╚════════════════════════════════════════════════════════╝"
+echo -e "  ${RED}${BOLD}╔══════════════════════════════════════════════════════════════╗${NC}"
+echo -e "  ${RED}${BOLD}║   Setup complete — D.L Platform ready on Android / Termux    ║${NC}"
+echo -e "  ${RED}${BOLD}╚══════════════════════════════════════════════════════════════╝${NC}"
 echo
 echo "  Activate venv each new Termux session:"
 echo "    source $REPO_ROOT/$VENV_PATH/bin/activate"
@@ -224,15 +236,20 @@ echo "    bash termux-run.sh                      # interactive menu"
 echo "    python trade.py                         # paper trading"
 echo "    python flashloan_terminal.py            # flash loan terminal"
 echo "    python flashloan_terminal.py --auto     # continuous arb scan"
+echo "    python check_balance.py                 # check wallet balance"
 echo "    uvicorn main:app --host 0.0.0.0 --port 8000"
 echo "    python -m kernel.watchdog_kernel        # full 174-agent kernel"
 echo
+echo "  Re-verify anytime:"
+echo "    python scripts/smoke_test.py"
+echo
 echo "  Config: nano .env"
 echo "  Guide:  cat TERMUX_FLASHLOAN_GUIDE.md"
+echo "  Quick reference: cat TERMUX_QUICK_REFERENCE.md"
 echo
 echo "  Platform limits:"
 echo "    uvloop:     disabled → asyncio (fully functional)"
-echo "    Cython:     ARM64 -O2 (no -march=native)"
+echo "    Engine:     pure Python (no Cython build needed)"
 echo "    Solidity:   4-layer fallback (works offline)"
 echo "    Docker:     unavailable — use Python directly"
 echo "    playwright: unavailable — DL_SYSTEM quest automation skipped"
