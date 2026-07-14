@@ -72,7 +72,7 @@ class TaskRequest(BaseModel):
 
 # ---------------- DEVICE INFO ----------------
 
-def device_info():
+def device_info() -> Dict[str, str]:
     return {
         "platform": platform.system(),
         "machine": platform.machine(),
@@ -83,7 +83,7 @@ def device_info():
 # ---------------- AGENT ----------------
 
 class Agent:
-    def __init__(self, name, agent_type):
+    def __init__(self, name: str, agent_type: AgentType) -> None:
         self.id = str(uuid.uuid4())[:8]
         self.name = name
         self.type = agent_type
@@ -94,25 +94,25 @@ class Agent:
 # ---------------- ORCHESTRATOR ----------------
 
 class Orchestrator:
-    def __init__(self):
+    def __init__(self) -> None:
         self.agents: Dict[str, Agent] = {}
-        self.task_queue = asyncio.Queue()
+        self.task_queue: asyncio.Queue[TaskRequest] = asyncio.Queue()
 
-    async def worker(self):
+    async def worker(self) -> None:
         while True:
             task = await self.task_queue.get()
             await self.execute_task(task)
             self.task_queue.task_done()
 
-    def create_agent(self, config: AgentConfig):
+    def create_agent(self, config: AgentConfig) -> Agent:
         agent = Agent(config.name, config.agent_type)
         self.agents[agent.id] = agent
         return agent
 
-    def list_agents(self):
+    def list_agents(self) -> list[Agent]:
         return list(self.agents.values())
 
-    async def execute_task(self, task: TaskRequest):
+    async def execute_task(self, task: TaskRequest) -> None:
         agent = self.agents.get(task.agent_id)
         if not agent:
             return
@@ -137,7 +137,7 @@ class Orchestrator:
 
 # ---------------- FUNCTIONS ----------------
 
-def monitor_system():
+def monitor_system() -> Dict[str, Any]:
     if not _PSUTIL:
         return {"error": "psutil not installed", "timestamp": datetime.now().isoformat()}
     return {
@@ -147,7 +147,7 @@ def monitor_system():
     }
 
 
-def file_manager(task):
+def file_manager(task: TaskRequest) -> Dict[str, Any] | list[str]:
     action = task.payload.get("action")
     if action == "list":
         path = task.payload.get("path", ".")
@@ -160,13 +160,32 @@ def file_manager(task):
     return {"status": "unknown"}
 
 
-async def fetch_url(url):
-    async with httpx.AsyncClient() as client:
-        r = await client.get(url)
-    return {"status": r.status_code, "size": len(r.text)}
+async def fetch_url(url: str) -> Dict[str, Any]:
+    """Fetch a URL with SSRF protection — blocks private/internal IPs."""
+    import ipaddress
+    from urllib.parse import urlparse
+    import socket as _socket
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return {"error": "only http/https URLs allowed"}
+        hostname = parsed.hostname
+        if not hostname:
+            return {"error": "invalid URL"}
+        try:
+            ip = ipaddress.ip_address(_socket.gethostbyname(hostname))
+            if ip.is_private or ip.is_loopback or ip.is_link_local:
+                return {"error": "access to private/internal URLs denied"}
+        except _socket.gaierror:
+            return {"error": "could not resolve hostname"}
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+            r = await client.get(url)
+        return {"status": r.status_code, "size": len(r.text)}
+    except Exception as e:
+        return {"error": str(e)}
 
 
-def analyze_text(text):
+def analyze_text(text: str) -> Dict[str, Any]:
     try:
         import httpx as _httpx
         r = _httpx.post(
@@ -181,7 +200,7 @@ def analyze_text(text):
 
 # ---------------- SCHEDULER ----------------
 
-async def scheduler():
+async def scheduler() -> None:
     while True:
         for agent in orchestrator.agents.values():
             if agent.type == AgentType.MONITOR:
@@ -194,37 +213,45 @@ async def scheduler():
 # ---------------- FASTAPI ----------------
 
 orchestrator = Orchestrator()
+_worker_tasks: list[asyncio.Task] = []
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _worker_tasks
     for _ in range(Config.MAX_WORKERS):
-        asyncio.create_task(orchestrator.worker())
-    asyncio.create_task(scheduler())
+        _worker_tasks.append(asyncio.create_task(orchestrator.worker()))
+    _scheduler_task = asyncio.create_task(scheduler())
     yield
+    # Cancel all background tasks on shutdown
+    for t in _worker_tasks:
+        t.cancel()
+    _scheduler_task.cancel()
+    # Wait for tasks to finish cancellation
+    await asyncio.gather(*_worker_tasks, _scheduler_task, return_exceptions=True)
 
 
 app = FastAPI(title="Aureon Agent System", lifespan=lifespan)
 
 
 @app.get("/")
-def root():
+def root() -> Dict[str, Any]:
     return {"status": "running", "device": device_info()}
 
 
 @app.get("/agents")
-def list_agents():
+def list_agents() -> list[Agent]:
     return orchestrator.list_agents()
 
 
 @app.post("/agents")
-def create_agent(config: AgentConfig):
+def create_agent(config: AgentConfig) -> Dict[str, str]:
     agent = orchestrator.create_agent(config)
     return {"agent_id": agent.id, "name": agent.name, "type": agent.type}
 
 
 @app.post("/tasks")
-async def add_task(task: TaskRequest):
+async def add_task(task: TaskRequest) -> Dict[str, bool]:
     await orchestrator.task_queue.put(task)
     return {"queued": True}
 

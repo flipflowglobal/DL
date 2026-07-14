@@ -1,38 +1,53 @@
 # ── Termux / Android requirements ─────────────────────────────────────────────
-# Use this file on Android Termux instead of requirements.txt:
+# Branch: termux/android-build
+#
+# Use on Android Termux:
 #   pip install -r requirements-termux.txt
 #
-# Differences from requirements.txt:
-#   - uvloop omitted   → not available on Android; code falls back to asyncio
-#   - py-solc-x added  → compiler.py auto-downloads ARM64 solc binary; if
-#                         py-solc-x install fails, compiler.py still works via
-#                         direct ARM solc binary, Remix API, or embedded bytecode
-#   - uvicorn (plain)  → avoids pulling uvloop as a transitive dependency via
-#                         the [standard] extra
+# Key differences from requirements.txt:
+#   - uvloop OMITTED   → not available on Android ARM64; code falls back to asyncio
+#   - uvicorn plain    → avoids uvloop as a transitive dep via [standard] extra
+#   - py-solc-x added  → compiler.py auto-injects ARM64 binary; 3 fallback layers
+#                        if py-solc-x itself fails to install
+#   - aiohttp added    → async HTTP client (ARM64-compatible)
+#   - rich added       → terminal UI (termux-run.sh menus)
 # ──────────────────────────────────────────────────────────────────────────────
 
 # ── Core ──────────────────────────────────────────────────────────────────────
 python-dotenv>=1.0.0
 requests>=2.31.0
 httpx>=0.25.0
+aiohttp>=3.9.0
+aiofiles>=23.0.0
 
 # ── Blockchain ────────────────────────────────────────────────────────────────
 web3>=6.11.0
 eth-account>=0.10.0
 eth-abi>=4.0.0
 websockets<14.0
+tenacity>=8.2.0         # RPC retry with exponential backoff (engine/mainnet/rpc_retry.py)
 
-# ── Solidity compiler (optional — compiler.py has 3 fallback layers) ─────────
+# ── Solidity compiler (optional — compiler.py has 3 fallback layers if this fails)
 py-solc-x>=2.0.0
+
+# ── Data / math ───────────────────────────────────────────────────────────────
+numpy>=1.24.0
 
 # ── Async / persistence ───────────────────────────────────────────────────────
 aiosqlite>=0.19.0
-# uvloop omitted — import is guarded with try/except in main.py and trade.py
+# uvloop OMITTED — guarded with try/except in main.py, trade.py, aureon_server.py
 
 # ── API server ────────────────────────────────────────────────────────────────
 fastapi>=0.104.0
-uvicorn>=0.24.0          # plain (no [standard]) to avoid uvloop transitive dep
+uvicorn>=0.24.0          # plain (no [standard]) — avoids uvloop transitive dep
 pydantic>=2.0.0
+
+# ── Terminal UI ───────────────────────────────────────────────────────────────
+rich>=13.0.0             # colourful tables and progress bars in termux-run.sh
+
+# ── Advanced math (optional) ──────────────────────────────────────────────────
+# Uncomment to enable GARCH volatility, bonding-curve, and cost-model modules:
+# scipy>=1.10.0
 
 # ── Testing ───────────────────────────────────────────────────────────────────
 pytest>=8.0.0

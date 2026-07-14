@@ -27,6 +27,13 @@ load_dotenv()
 
 logger = logging.getLogger("aureon.arbitrage_scanner")
 
+# When DRY_RUN is false, this process is authorized to broadcast real
+# transactions (see trade.py / flashloan_terminal.py). In that mode we must
+# never fabricate a spread from random noise — a fake opportunity feeding a
+# live executor would trade real funds on a number nobody quoted. DRY_RUN
+# defaults to true (safe) so an unset env var never enables live faking.
+_DRY_RUN = os.getenv("DRY_RUN", "true").lower() in ("1", "true", "yes")
+
 
 class ArbitrageScanner:
     """
@@ -140,7 +147,19 @@ class ArbitrageScanner:
         return prices
 
     def _simulated_prices(self, base_price: float) -> dict:
-        """Synthetic prices with random ±1 % noise per DEX (simulation mode)."""
+        """
+        Synthetic prices with random ±1 % noise per DEX — DRY_RUN only.
+
+        Never used when DRY_RUN=false: fabricating a spread from noise and
+        feeding it to a live executor would trade real funds on a price
+        nobody actually quoted on-chain.
+        """
+        if not _DRY_RUN:
+            logger.error(
+                "No live DEX price source available and DRY_RUN=false — "
+                "refusing to fabricate a price for live trading."
+            )
+            return {}
         return {
             "uniswap_v3": base_price * (1 + random.uniform(-0.01,  0.01)),
             "sushiswap":  base_price * (1 + random.uniform(-0.01,  0.01)),
@@ -234,3 +253,23 @@ class ArbitrageScanner:
             }]
 
         return None
+
+    async def scan_bellman(self, w3=None) -> list:
+        """
+        Run the SPFA Bellman-Ford scanner with CLMM slippage + Monte Carlo.
+
+        Delegates to nexus_arb.bellman_ford.BellmanFordScanner.
+        Returns a list of ArbRoute objects sorted by net_profit_usd desc.
+        Falls back to empty list if nexus_arb is unavailable.
+        """
+        try:
+            from nexus_arb.bellman_ford import BellmanFordScanner
+            scanner = BellmanFordScanner(w3=w3)
+            routes  = await scanner.scan()
+            logger.info(
+                "BellmanFord scan: %d profitable route(s) found", len(routes)
+            )
+            return routes
+        except Exception as exc:
+            logger.debug("scan_bellman failed: %s", exc)
+            return []

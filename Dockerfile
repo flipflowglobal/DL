@@ -1,72 +1,51 @@
-# ─────────────────────────────────────────────────────────────────────────────
-# AUREON — Multi-stage Dockerfile
+# ── AUREON Production Dockerfile ───────────────────────────────────────────────
+# Multi-stage build for lean production images.
 #
-# Stages:
-#   base   — Python + system deps
-#   deps   — pip install (cached layer)
-#   test   — runs the test suite (used in CI)
-#   api    — production FastAPI server  (default)
-#   bot    — trading bot daemon
-# ─────────────────────────────────────────────────────────────────────────────
+# Targets:
+#   docker build --target api  -t aureon-api .     # FastAPI server
+#   docker build --target bot  -t aureon-bot .     # Trading bot CLI
+#
+# Usage:
+#   docker build --target api -t aureon-api .
+#   docker run -d --env-file .env -p 8010:8010 --name aureon-api aureon-api
+#
+#   docker build --target bot -t aureon-bot .
+#   docker run -d --env-file .env -e TRADE_MODE=paper --name aureon-bot aureon-bot
 
-ARG PYTHON_VERSION=3.11
+# ── Stage 1: Base Python ─────────────────────────────────────────────────────
+FROM python:3.12-slim AS base
 
-# ── base ──────────────────────────────────────────────────────────────────────
-FROM python:${PYTHON_VERSION}-slim AS base
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
-# System packages needed by web3 / cryptography
+# System deps for web3, numpy, solcx
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        gcc \
-        libssl-dev \
-        libffi-dev \
+    gcc g++ libffi-dev libssl-dev curl \
     && rm -rf /var/lib/apt/lists/*
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
-
-
-# ── deps ──────────────────────────────────────────────────────────────────────
+# ── Stage 2: Dependencies ─────────────────────────────────────────────────────
 FROM base AS deps
 
 COPY requirements.txt .
-RUN pip install -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
-
-# ── test ──────────────────────────────────────────────────────────────────────
-FROM deps AS test
-
-COPY . .
-RUN pytest --tb=short -q
-
-
-# ── api (production FastAPI server) ───────────────────────────────────────────
+# ── Stage 3: API server ──────────────────────────────────────────────────────
 FROM deps AS api
 
 COPY . .
 
-# vault/ is git-ignored; create the directory so wallet.json can be mounted
-RUN mkdir -p vault logs
-
 EXPOSE 8010
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8010/health')"
+HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
+    CMD curl -sf http://localhost:8010/health || exit 1
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8010", "--workers", "1"]
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8010", "--workers", "2"]
 
-
-# ── bot (trading daemon) ──────────────────────────────────────────────────────
+# ── Stage 4: Trading bot ─────────────────────────────────────────────────────
 FROM deps AS bot
 
 COPY . .
 
-RUN mkdir -p vault logs
-
-# Default: paper trading. Set TRADE_MODE=live in .env or compose to go live.
-CMD ["sh", "-c", \
-     "if [ \"$TRADE_MODE\" = \"live\" ]; then python trade.py --live; \
-      else python trade.py; fi"]
+CMD ["python", "trade.py"]

@@ -22,6 +22,8 @@ from typing import Optional
 
 from web3 import Web3
 
+from engine.mainnet.rpc_retry import rpc_retry
+
 logger = logging.getLogger("aureon.uniswap_v3")
 
 # ── Mainnet constants ─────────────────────────────────────────────────────────
@@ -81,20 +83,24 @@ class UniswapV3:
     def get_eth_price_usdc(self, fee: int = FEE_LOW) -> Optional[float]:
         """
         Return the WETH→USDC spot price for the given fee tier.
-        Returns USD price as float, or None on failure.
+        Returns USD price as float, or None on failure (retried with
+        exponential backoff on transient RPC errors first).
         """
         try:
-            amount_out_raw = self.quoter.functions.quoteExactInputSingle(
-                self._weth,
-                self._usdc,
-                fee,
-                _ONE_ETH_WEI,
-                0,
-            ).call()
+            amount_out_raw = rpc_retry()(self._quote_exact_input_single)(fee)
             return amount_out_raw / 1e6    # USDC has 6 decimals
         except Exception as exc:
             logger.warning("Price quote failed (fee=%d): %s", fee, exc)
             return None
+
+    def _quote_exact_input_single(self, fee: int) -> int:
+        return self.quoter.functions.quoteExactInputSingle(
+            self._weth,
+            self._usdc,
+            fee,
+            _ONE_ETH_WEI,
+            0,
+        ).call()
 
     # ── synchronous best-price (sequential — original behaviour) ─────────────
 
@@ -154,7 +160,7 @@ class UniswapV3:
         fee:           int = FEE_MEDIUM,
     ) -> Optional[int]:
         """Generic quote: returns raw amountOut for any token pair."""
-        try:
+        def _quote() -> int:
             return self.quoter.functions.quoteExactInputSingle(
                 Web3.to_checksum_address(token_in),
                 Web3.to_checksum_address(token_out),
@@ -162,6 +168,8 @@ class UniswapV3:
                 amount_in_wei,
                 0,
             ).call()
+        try:
+            return rpc_retry()(_quote)()
         except Exception as exc:
             logger.warning("quote_token_out failed: %s", exc)
             return None

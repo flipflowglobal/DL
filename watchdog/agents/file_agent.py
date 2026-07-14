@@ -64,7 +64,17 @@ def _import_ok(path: Path, repo_root: Path) -> tuple[bool, str]:
     """
     Try to import the module corresponding to *path* via importlib.
     Returns (True, "") on success or (False, error) on failure.
+
+    Catches BaseException (not just Exception) to prevent SystemExit,
+    KeyboardInterrupt, and other BaseException subclasses from crashing
+    the event loop.  Scripts that call setup() or sys.exit() at module
+    level will be caught here instead of propagating.
     """
+    # Never try to exec_module on setup/build scripts — they run code at
+    # module level (setup(), sys.exit()) which is unsafe to import.
+    name = path.name.lower()
+    if name.startswith("setup_") or name.startswith("build"):
+        return True, ""  # skip — syntax check already covers these
     try:
         # Derive dotted module name from path relative to repo_root
         rel = path.relative_to(repo_root)
@@ -83,7 +93,7 @@ def _import_ok(path: Path, repo_root: Path) -> tuple[bool, str]:
         # Execute in a throwaway namespace — don't pollute sys.modules
         spec.loader.exec_module(mod)    # type: ignore[union-attr]
         return True, ""
-    except Exception as e:
+    except BaseException as e:
         return False, f"{type(e).__name__}: {e}"
 
 
@@ -119,6 +129,19 @@ class FileAgent(WatchdogAgent):
     # ── Check ─────────────────────────────────────────────────────────────────
 
     async def check(self) -> WatchdogEvent:
+        try:
+            return self._check_impl()
+        except BaseException as exc:
+            # Never let a single file agent crash the entire event loop.
+            # Catch BaseException (SystemExit, KeyboardInterrupt, etc.)
+            self.log.error("check() crashed for %s: %s", self.path.name, exc)
+            return self._make_event(
+                EventType.FILE_IMPORT_ERROR,
+                EventSeverity.WARNING,
+                f"Agent check crashed: {type(exc).__name__}: {exc}",
+            )
+
+    def _check_impl(self) -> WatchdogEvent:
         # ── 1. Existence ──────────────────────────────────────────────────────
         if not self.path.exists():
             return self._make_event(

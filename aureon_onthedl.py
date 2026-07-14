@@ -31,6 +31,7 @@ except ImportError:
 
 try:
     from solders.keypair import Keypair
+    # pyrefly: ignore [missing-import]
     from solana.rpc.api import Client as SolanaClient
     _SOLANA = True
 except ImportError:
@@ -71,7 +72,7 @@ class TaskRequest(BaseModel):
     payload: Dict[str, Any] = {}
 
 class Agent:
-    def __init__(self, name, agent_type):
+    def __init__(self, name: str, agent_type: AgentType) -> None:
         self.id = str(uuid.uuid4())[:8]
         self.name = name
         self.type = agent_type
@@ -79,22 +80,22 @@ class Agent:
         self.created = datetime.now()
 
 class Orchestrator:
-    def __init__(self):
+    def __init__(self) -> None:
         self.agents: Dict[str, Agent] = {}
-        self.task_queue = asyncio.Queue()
+        self.task_queue: asyncio.Queue[TaskRequest] = asyncio.Queue()
 
-    async def worker(self):
+    async def worker(self) -> None:
         while True:
             task = await self.task_queue.get()
             await self.execute_task(task)
             self.task_queue.task_done()
 
-    def create_agent(self, config: AgentConfig):
+    def create_agent(self, config: AgentConfig) -> Agent:
         agent = Agent(config.name, config.agent_type)
         self.agents[agent.id] = agent
         return agent
 
-    async def execute_task(self, task: TaskRequest):
+    async def execute_task(self, task: TaskRequest) -> None:
         agent = self.agents.get(task.agent_id)
         if not agent:
             logger.warning("Agent not found: %s", task.agent_id)
@@ -120,7 +121,7 @@ class Orchestrator:
         agent.status = AgentStatus.IDLE
 
 # ---------------- SYSTEM FUNCTIONS ----------------
-def monitor_system():
+def monitor_system() -> Dict[str, Any]:
     if not _PSUTIL:
         return {"error": "psutil not available", "timestamp": datetime.now().isoformat()}
     return {
@@ -129,19 +130,43 @@ def monitor_system():
         "timestamp": datetime.now().isoformat(),
     }
 
-def file_manager(task):
+def file_manager(task: TaskRequest) -> Dict[str, Any] | list[str]:
     action = task.payload.get("action")
     if action == "list":
         path = task.payload.get("path", ".")
-        return [str(p) for p in Path(path).glob("*")]
+        # Restrict to project directory — prevent path traversal
+        base = Path(__file__).resolve().parent
+        target = (base / path).resolve()
+        if not str(target).startswith(str(base)):
+            return {"error": "access denied — path outside project directory"}
+        return [str(p) for p in target.glob("*")]
     return {"status": "unknown"}
 
-async def fetch_url(url):
-    async with httpx.AsyncClient() as client:
-        r = await client.get(url)
+async def fetch_url(url: str) -> Dict[str, Any]:
+    """Fetch a URL with SSRF protection — blocks private/internal IPs."""
+    import ipaddress
+    from urllib.parse import urlparse
+    import socket as _socket
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return {"error": "only http/https URLs allowed"}
+        hostname = parsed.hostname
+        if not hostname:
+            return {"error": "invalid URL"}
+        try:
+            ip = ipaddress.ip_address(_socket.gethostbyname(hostname))
+            if ip.is_private or ip.is_loopback or ip.is_link_local:
+                return {"error": "access to private/internal URLs denied"}
+        except _socket.gaierror:
+            return {"error": "could not resolve hostname"}
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+            r = await client.get(url)
         return {"status": r.status_code, "size": len(r.text)}
+    except Exception as e:
+        return {"error": str(e)}
 
-def analyze_text(text):
+def analyze_text(text: str) -> Dict[str, Any]:
     return {"analysis": f"Text length: {len(text)}"}
 
 # ---------------- BLOCKCHAIN MODULE ----------------
@@ -151,7 +176,7 @@ bsc_client = Web3(Web3.HTTPProvider(BSC_RPC))
 
 wallets: Dict[str, dict] = {"solana": {}, "ethereum": {}, "bsc": {}}
 
-async def blockchain_task(payload: Dict[str, Any]):
+async def blockchain_task(payload: Dict[str, Any]) -> Dict[str, Any]:
     command = payload.get("command")
     chain = payload.get("chain", "").lower()
 
@@ -205,16 +230,16 @@ app = FastAPI(title="Aureon + OnTheDL System", lifespan=lifespan)
 
 
 @app.get("/")
-def root():
+def root() -> Dict[str, str]:
     return {"status": "running"}
 
 @app.post("/agents")
-def create_agent(config: AgentConfig):
+def create_agent(config: AgentConfig) -> Dict[str, str]:
     agent = orchestrator.create_agent(config)
     return {"agent_id": agent.id, "name": agent.name, "type": agent.type}
 
 @app.post("/tasks")
-async def add_task(task: TaskRequest):
+async def add_task(task: TaskRequest) -> Dict[str, bool]:
     await orchestrator.task_queue.put(task)
     return {"queued": True}
 

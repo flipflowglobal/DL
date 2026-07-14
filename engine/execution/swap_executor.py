@@ -15,10 +15,12 @@ EIP-1559 upgrade (replaces legacy gasPrice):
   - Waits for on-chain confirmation and detects reverts
   - Token approvals are confirmed before swap proceeds
 
-Mainnet addresses:
-  SwapRouter02 : 0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45
-  WETH         : 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2
-  USDC         : 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48
+Router: Uniswap V3 SwapRouter (deadline-based ABI) — deployed at the same
+address across Ethereum mainnet, Polygon, Optimism, Arbitrum, and public
+testnets (verified: https://github.com/Uniswap/v3-periphery deploys.md).
+  SwapRouter : 0xE592427A0AEce92De3Edee1F18E0157C05861564
+  WETH (mainnet) : 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2
+  USDC (mainnet) : 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48
 
 Backwards compatibility:
   The constructor still accepts (WalletConfig, rpc_url) for compatibility
@@ -41,14 +43,20 @@ from engine.mainnet.transaction_manager import TransactionManager
 
 logger = logging.getLogger("aureon.swap_executor")
 
-# ── Mainnet contract addresses ────────────────────────────────────────────────
+# ── Contract addresses (chain-aware via env) ──────────────────────────────────
+# Defaults are Ethereum mainnet. Override in .env for other networks:
+#   WETH_ADDRESS=0xC558DBdd856501FCd9aaF1E62eae57A9F0629a3c  # Sepolia
+#   USDC_ADDRESS=0x94a9D9AC8a22534E3FaCa9F4e7F2E2cf85d5E4C8  # Sepolia
 
-# SwapRouter02 supports both V2 and V3 routing and is the recommended router
 SWAP_ROUTER  = os.getenv(
-    "UNISWAP_ROUTER_ADDRESS", "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
+    "UNISWAP_ROUTER_ADDRESS", "0xE592427A0AEce92De3Edee1F18E0157C05861564"
 )
-WETH_ADDRESS = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
-USDC_ADDRESS = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+WETH_ADDRESS = os.getenv(
+    "WETH_ADDRESS", "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+)
+USDC_ADDRESS = os.getenv(
+    "USDC_ADDRESS", "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+)
 
 ROUTER_ABI = [
     {
@@ -64,9 +72,10 @@ ROUTER_ABI = [
                     {"name": "tokenOut",          "type": "address"},
                     {"name": "fee",               "type": "uint24"},
                     {"name": "recipient",         "type": "address"},
+                    {"name": "deadline",          "type": "uint256"},
                     {"name": "amountIn",          "type": "uint256"},
                     {"name": "amountOutMinimum",  "type": "uint256"},
-                    {"name": "sqrtPriceLimitX96", "type": "uint256"},
+                    {"name": "sqrtPriceLimitX96", "type": "uint160"},
                 ],
             }
         ],
@@ -126,6 +135,7 @@ class SwapExecutor:
         slippage:      float           = 0.005,
         expected_usdc: Optional[float] = None,
         wait:          bool            = True,
+        dry_run:       bool            = False,
     ) -> str:
         """
         Sell ``amount_eth`` ETH for USDC on Uniswap V3.
@@ -137,11 +147,17 @@ class SwapExecutor:
         expected_usdc : quoted USDC output; used to compute amountOutMinimum.
                         If None, min_out = 0 (any output accepted — risky on mainnet).
         wait          : if True, waits for on-chain confirmation (default True)
+        dry_run       : if True, log intent and return zero-hash without broadcasting
 
         Returns
         -------
-        Hex transaction hash string (confirmed if wait=True).
+        Hex transaction hash string (confirmed if wait=True), or zero-hash in dry_run.
         """
+        if dry_run:
+            logger.info("[DRY_RUN] Would swap %.6f ETH → USDC on chain %s (not broadcast)",
+                        amount_eth, os.getenv("CHAIN_ID", "1"))
+            return "0x" + "0" * 64
+
         amount_in = self.w3.to_wei(amount_eth, "ether")
 
         min_out = (
@@ -155,12 +171,13 @@ class SwapExecutor:
             Web3.to_checksum_address(USDC_ADDRESS),
             self.DEFAULT_FEE,
             self.wallet.account.address,
+            int(time.time()) + 300,   # 5-minute deadline
             amount_in,
             min_out,
             0,    # no sqrt price limit
         )
 
-        calldata = self.router.encodeABI(fn_name="exactInputSingle", args=[params])
+        calldata = self.router.encode_abi("exactInputSingle", args=[params])
 
         tx = self._tx_mgr.build_tx(
             to=SWAP_ROUTER,
@@ -187,6 +204,7 @@ class SwapExecutor:
         slippage:     float           = 0.005,
         expected_eth: Optional[float] = None,
         wait:         bool            = True,
+        dry_run:      bool            = False,
     ) -> str:
         """
         Sell ``amount_usdc`` USDC for ETH (WETH) on Uniswap V3.
@@ -197,11 +215,17 @@ class SwapExecutor:
         slippage     : max acceptable slippage (default 0.5 %)
         expected_eth : quoted ETH output for min-out calculation
         wait         : wait for on-chain confirmation (default True)
+        dry_run      : if True, log intent and return zero-hash without broadcasting
 
         Returns
         -------
-        Hex transaction hash string.
+        Hex transaction hash string, or zero-hash in dry_run.
         """
+        if dry_run:
+            logger.info("[DRY_RUN] Would swap %.2f USDC → ETH on chain %s (not broadcast)",
+                        amount_usdc, os.getenv("CHAIN_ID", "1"))
+            return "0x" + "0" * 64
+
         amount_in = int(amount_usdc * 1e6)   # USDC has 6 decimals
         min_out   = (
             self.w3.to_wei(expected_eth * (1 - slippage), "ether")
@@ -217,12 +241,13 @@ class SwapExecutor:
             Web3.to_checksum_address(WETH_ADDRESS),
             self.DEFAULT_FEE,
             self.wallet.account.address,
+            int(time.time()) + 300,   # 5-minute deadline
             amount_in,
             min_out,
             0,
         )
 
-        calldata = self.router.encodeABI(fn_name="exactInputSingle", args=[params])
+        calldata = self.router.encode_abi("exactInputSingle", args=[params])
 
         tx = self._tx_mgr.build_tx(
             to=SWAP_ROUTER,

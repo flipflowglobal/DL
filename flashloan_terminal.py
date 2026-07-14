@@ -113,9 +113,9 @@ def _has_private_key() -> bool:
 
 def _banner() -> None:
     print()
-    print(_c("  ╔══════════════════════════════════════════════════════════════╗", _CYAN))
-    print(_c("  ║         AUREON Flash Loan Terminal  —  Local Host           ║", _CYAN))
-    print(_c("  ╚══════════════════════════════════════════════════════════════╝", _CYAN))
+    print(_c("  ╔══════════════════════════════════════════════════════════════╗", _RED))
+    print(_c("  ║   D.L Platform Flashloans Redline  —  Termux / Local Host   ║", _RED))
+    print(_c("  ╚══════════════════════════════════════════════════════════════╝", _RED))
     print()
     print(f"  {_c('Wallet', _BOLD)}   : {_load_wallet_address()}")
     print(f"  {_c('Network', _BOLD)}  : {_chain_name()}")
@@ -180,6 +180,15 @@ class FlashLoanTerminal:
         receiver = os.getenv("FLASH_RECEIVER_ADDRESS")
 
         if not rpc or not pk or not receiver:
+            return
+
+        from config import is_placeholder_key
+        if is_placeholder_key(pk):
+            print(
+                f"  {_c('[!]', _YELLOW)} PRIVATE_KEY is a publicly-known test key "
+                "(Hardhat/Anvil default or all-zero/all-f placeholder) — refusing "
+                "to initialise the live executor. Run setup_wallet.py for a real wallet."
+            )
             return
 
         try:
@@ -330,10 +339,17 @@ class FlashLoanTerminal:
         # Execute
         print(f"\n  {_c('Executing flash loan…', _CYAN)}")
         try:
+            # On-chain profit floor (WETH wei): require realised net profit to
+            # be at least half the off-chain estimate so an MEV-eroded trade
+            # reverts on-chain instead of burning gas for ~0 gain.
+            min_profit_wei = int(
+                (est_profit / max(eth_price or 0, 1e-9)) * 1e18 * 0.5
+            ) if eth_price else 0
             receipt = self.flash_executor.execute_from_result(
                 result,
                 borrow_amount_eth=FLASH_LOAN_AMOUNT,
                 dry_run=DRY_RUN,
+                min_profit_wei=max(min_profit_wei, 0),
             )
 
             if receipt and hasattr(receipt, "tx_hash"):
@@ -457,12 +473,13 @@ class FlashLoanTerminal:
               f"{'─' * 8}  {'─' * 10}  {'─' * 20}")
 
         for i, t in enumerate(self.portfolio.trades, 1):
-            ts = t.get("timestamp", "")[:19]
-            side = t.get("side", "?")
-            price = t.get("price_usd", 0)
-            amount = t.get("amount_eth", 0)
-            value = t.get("value_usd", 0)
-            tx = t.get("tx_hash") or "—"
+            td = t.to_dict() if hasattr(t, "to_dict") else t
+            ts = (td.get("timestamp", "") if isinstance(td, dict) else getattr(t, "timestamp", ""))[:19]
+            side = td.get("side", "?") if isinstance(td, dict) else getattr(t, "side", "?")
+            price = td.get("price_usd", 0) if isinstance(td, dict) else getattr(t, "price_usd", 0)
+            amount = td.get("amount_eth", 0) if isinstance(td, dict) else getattr(t, "amount_eth", 0)
+            value = td.get("value_usd", 0) if isinstance(td, dict) else getattr(t, "value_usd", 0)
+            tx = (td.get("tx_hash") if isinstance(td, dict) else getattr(t, "tx_hash", None)) or "—"
             if len(tx) > 20:
                 tx = tx[:17] + "…"
             print(f"  {i:>3}  {ts:>20}  {side:>10}  ${price:>9,.2f}  "
@@ -582,7 +599,7 @@ def interactive(terminal: FlashLoanTerminal) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="AUREON Flash Loan Terminal — interactive flash loan system",
+        description="D.L Platform Flashloans Redline — interactive flash loan system",
     )
     parser.add_argument(
         "--scan", action="store_true",

@@ -10,6 +10,7 @@ numpy>=1.24.0
 web3>=6.11.0
 eth-account>=0.10.0
 websockets<14.0
+tenacity>=8.2.0         # RPC retry with exponential backoff (engine/mainnet/rpc_retry.py)
 
 # ── Async / persistence ───────────────────────────────────────────────────────
 aiosqlite>=0.19.0
@@ -25,9 +26,10 @@ pydantic>=2.0.0
 py-solc-x>=2.0.0        # Solidity compiler wrapper (Phase 4)
 
 # ── Nexus-ARB algorithms ─────────────────────────────────────────────────────
-numpy>=1.24.0
-torch>=2.0.0
 eth-abi>=4.0.0          # ABI encoding for flash loan calldata
+
+# ── ML / RL (optional — used by PPO strategy, install separately) ─────────────
+# torch>=2.0.0          # pip install torch  (large download, ~2GB)
 
 # ── Testing ───────────────────────────────────────────────────────────────────
 pytest>=8.0.0

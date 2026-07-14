@@ -25,7 +25,7 @@ load_dotenv(".env")
 
 try:
     from solders.keypair import Keypair
-    from solana.rpc.api import Client as SolanaClient
+    from solana.rpc.api import Client as SolanaClient  # pyrefly: ignore [missing-import]
     _SOLANA = True
 except ImportError:
     _SOLANA = False
@@ -61,7 +61,7 @@ class TaskRequest(BaseModel):
     payload: Dict[str, Any] = {}
 
 class Agent:
-    def __init__(self, name, agent_type):
+    def __init__(self, name: str, agent_type: AgentType) -> None:
         self.id = str(uuid.uuid4())[:8]
         self.name = name
         self.type = agent_type
@@ -69,22 +69,22 @@ class Agent:
         self.created = datetime.now()
 
 class Orchestrator:
-    def __init__(self):
+    def __init__(self) -> None:
         self.agents: Dict[str, Agent] = {}
-        self.task_queue = asyncio.Queue()
+        self.task_queue: asyncio.Queue[TaskRequest] = asyncio.Queue()
 
-    async def worker(self):
+    async def worker(self) -> None:
         while True:
             task = await self.task_queue.get()
             await self.execute_task(task)
             self.task_queue.task_done()
 
-    def create_agent(self, config: AgentConfig):
+    def create_agent(self, config: AgentConfig) -> Agent:
         agent = Agent(config.name, config.agent_type)
         self.agents[agent.id] = agent
         return agent
 
-    async def execute_task(self, task: TaskRequest):
+    async def execute_task(self, task: TaskRequest) -> None:
         agent = self.agents.get(task.agent_id)
         if not agent:
             logger.warning("Agent not found: %s", task.agent_id)
@@ -108,9 +108,13 @@ bsc_client = Web3(Web3.HTTPProvider(BSC_RPC))
 
 wallets: Dict[str, dict] = {"solana": {}, "ethereum": {}, "bsc": {}}
 
-async def blockchain_task(payload: Dict[str, Any]):
+async def blockchain_task(payload: Dict[str, Any]) -> Dict[str, Any]:
     command = payload.get("command", "")
     chain = payload.get("chain", "").lower()
+
+    def _is_valid_eth_address(addr: str) -> bool:
+        """Validate an Ethereum/BSC address (0x + 40 hex chars)."""
+        return isinstance(addr, str) and len(addr) == 42 and addr.startswith("0x") and all(c in "0123456789abcdefABCDEF" for c in addr[2:])
 
     if command == "new_wallet":
         if chain == "solana":
@@ -132,6 +136,8 @@ async def blockchain_task(payload: Dict[str, Any]):
             if not _SOLANA or solana_client is None:
                 return {"error": "solana not available"}
             address = payload.get("address")
+            if not address or not isinstance(address, str):
+                return {"error": "missing or invalid Solana address"}
             res = solana_client.get_balance(address)
             return {"address": address, "balance_lamports": res.value}
         elif chain in ("ethereum", "bsc"):
@@ -139,40 +145,51 @@ async def blockchain_task(payload: Dict[str, Any]):
             if w3 is None:
                 return {"error": f"RPC not configured for {chain}"}
             address = payload.get("address")
-            balance = w3.eth.get_balance(address)
-            return {
-                "address": address,
-                "balance_wei": balance,
-                "balance_eth": float(w3.from_wei(balance, "ether")),
-            }
+            if not _is_valid_eth_address(address):
+                return {"error": "invalid Ethereum/BSC address format"}
+            try:
+                balance = w3.eth.get_balance(address)
+                return {
+                    "address": address,
+                    "balance_wei": balance,
+                    "balance_eth": float(w3.from_wei(balance, "ether")),
+                }
+            except Exception as exc:
+                return {"error": f"RPC call failed: {exc}"}
 
     return {"status": "unknown command or chain"}
 
 # ---------------- FASTAPI ----------------
 orchestrator = Orchestrator()
+_worker_tasks: list[asyncio.Task] = []
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _worker_tasks
     for _ in range(2):
-        asyncio.create_task(orchestrator.worker())
+        _worker_tasks.append(asyncio.create_task(orchestrator.worker()))
     yield
+    # Cancel all background tasks on shutdown
+    for t in _worker_tasks:
+        t.cancel()
+    await asyncio.gather(*_worker_tasks, return_exceptions=True)
 
 
 app = FastAPI(title="Aureon Blockchain System", lifespan=lifespan)
 
 
 @app.get("/")
-def root():
+def root() -> Dict[str, str]:
     return {"status": "running"}
 
 @app.post("/agents")
-def create_agent(config: AgentConfig):
+def create_agent(config: AgentConfig) -> Dict[str, str]:
     agent = orchestrator.create_agent(config)
     return {"agent_id": agent.id, "name": agent.name, "type": agent.type}
 
 @app.post("/tasks")
-async def add_task(task: TaskRequest):
+async def add_task(task: TaskRequest) -> Dict[str, bool]:
     await orchestrator.task_queue.put(task)
     return {"queued": True}
 

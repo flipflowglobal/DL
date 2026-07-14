@@ -3,7 +3,46 @@
 // Proprietary — see LICENSE in repository root.
 pragma solidity ^0.8.20;
 
-import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+// ── ERC-20 (self-contained — no external package dependency) ──────────────────
+
+interface IERC20 {
+    function balanceOf(address account) external view returns (uint256);
+    function transfer(address to, uint256 amount) external returns (bool);
+    function approve(address spender, uint256 amount) external returns (bool);
+    function transferFrom(address from, address to, uint256 amount) external returns (bool);
+}
+
+/// @dev Minimal safe-transfer helpers for non-standard ERC-20s (e.g. USDT,
+///      which does not return a bool and requires resetting allowance to 0
+///      before changing it). Equivalent semantics to OpenZeppelin's
+///      SafeERC20, vendored inline so this contract has zero external
+///      package dependencies and compiles with a bare solc binary.
+library SafeERC20Lib {
+    function safeTransfer(IERC20 token, address to, uint256 amount) internal {
+        _callOptionalReturn(token, abi.encodeWithSelector(IERC20.transfer.selector, to, amount));
+    }
+
+    function forceApprove(IERC20 token, address spender, uint256 amount) internal {
+        bytes memory approveCall = abi.encodeWithSelector(IERC20.approve.selector, spender, amount);
+        if (!_callOptionalReturnBool(token, approveCall)) {
+            _callOptionalReturn(token, abi.encodeWithSelector(IERC20.approve.selector, spender, 0));
+            _callOptionalReturn(token, approveCall);
+        }
+    }
+
+    function _callOptionalReturn(IERC20 token, bytes memory data) private {
+        (bool success, bytes memory returndata) = address(token).call(data);
+        require(success, "SafeERC20Lib: call failed");
+        if (returndata.length > 0) {
+            require(abi.decode(returndata, (bool)), "SafeERC20Lib: operation did not succeed");
+        }
+    }
+
+    function _callOptionalReturnBool(IERC20 token, bytes memory data) private returns (bool) {
+        (bool success, bytes memory returndata) = address(token).call(data);
+        return success && (returndata.length == 0 || abi.decode(returndata, (bool)));
+    }
+}
 
 // ── Aave V3 ───────────────────────────────────────────────────────────────────
 
@@ -25,15 +64,6 @@ interface IAavePool {
         bytes calldata params,
         uint16 referralCode
     ) external;
-}
-
-// ── ERC-20 ────────────────────────────────────────────────────────────────────
-
-interface IERC20 {
-    function balanceOf(address account) external view returns (uint256);
-    function transfer(address to, uint256 amount) external returns (bool);
-    function approve(address spender, uint256 amount) external returns (bool);
-    function transferFrom(address from, address to, uint256 amount) external returns (bool);
 }
 
 // ── Uniswap V3 ────────────────────────────────────────────────────────────────
@@ -126,6 +156,7 @@ interface IBalancerVault {
 // ═════════════════════════════════════════════════════════════════════════════
 
 contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
+    using SafeERC20Lib for IERC20;
 
     // ── DEX type identifiers ──────────────────────────────────────────────────
     uint8 public constant DEX_UNI_V3    = 0;
@@ -137,10 +168,16 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
     // ── State ─────────────────────────────────────────────────────────────────
     address public immutable owner;
     address public immutable aavePool;
+    bool    public paused;
+    uint256 public minDeadlineBuffer = 30; // seconds buffer before step deadline
+
+    // Reentrancy guard status (1 = not entered, 2 = entered).
+    uint256 private _reentrancyStatus = 1;
 
     // ── Events ────────────────────────────────────────────────────────────────
     event FlashExecuted(address indexed asset, uint256 borrowed, uint256 profit, uint256 steps);
     event ProfitWithdrawn(address indexed token, address indexed to, uint256 amount);
+    event EmergencyPause(address indexed by, bool paused);
 
     // ── Modifiers ─────────────────────────────────────────────────────────────
     modifier onlyOwner() {
@@ -153,11 +190,33 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
         _;
     }
 
+    modifier whenNotPaused() {
+        require(!paused, "NFR: paused");
+        _;
+    }
+
+    /// @dev Defense-in-depth against reentrancy via malicious token hooks
+    ///      during swap steps. Applied to the Aave callback and withdrawals —
+    ///      NOT to initiate(), because initiate() legitimately nests into
+    ///      executeOperation() within the same transaction via the Aave pool.
+    modifier nonReentrant() {
+        require(_reentrancyStatus == 1, "NFR: reentrant call");
+        _reentrancyStatus = 2;
+        _;
+        _reentrancyStatus = 1;
+    }
+
     // ── Constructor ───────────────────────────────────────────────────────────
     constructor(address _aavePool) {
         require(_aavePool != address(0), "NFR: zero pool");
         owner    = msg.sender;
         aavePool = _aavePool;
+    }
+
+    /// @notice Toggle emergency pause (circuit breaker). Only owner.
+    function setPaused(bool _paused) external onlyOwner {
+        paused = _paused;
+        emit EmergencyPause(msg.sender, _paused);
     }
 
     // ── SwapStep encoding ─────────────────────────────────────────────────────
@@ -196,7 +255,7 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
         uint256 amount,
         bytes calldata steps,
         uint256 minProfit
-    ) external onlyOwner {
+    ) external onlyOwner whenNotPaused {
         // Pack minProfit into params so executeOperation can access it
         bytes memory params = abi.encode(steps, minProfit);
         IAavePool(aavePool).flashLoanSimple(
@@ -216,44 +275,47 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
         uint256 premium,
         address initiator,
         bytes calldata params
-    using SafeERC20 for IERC20;
-
-    ) external override onlyPool returns (bool) {
+    ) external override onlyPool nonReentrant returns (bool) {
         require(initiator == address(this), "NFR: invalid initiator");
 
         (bytes memory stepsEncoded, uint256 minProfit) =
             abi.decode(params, (bytes, uint256));
-
         SwapStep[] memory steps = abi.decode(stepsEncoded, (SwapStep[]));
         require(steps.length > 0, "NFR: empty steps");
         require(steps.length <= 8, "NFR: too many steps");
 
+        uint256 profit = _runStepsAndRepay(asset, amount, premium, steps, minProfit);
+
+        emit FlashExecuted(asset, amount, profit, steps.length);
+        return true;
+    }
+
+    /// @dev Split out of executeOperation() to keep each function's local
+    ///      stack usage within the legacy codegen's depth limit.
+    function _runStepsAndRepay(
+        address asset,
+        uint256 amount,
+        uint256 premium,
+        SwapStep[] memory steps,
+        uint256 minProfit
+    ) private returns (uint256 profit) {
         // Track the contract's pre-existing balance separately so profitability
         // is measured only on the flash-loan operation, in the borrowed asset.
         uint256 startingAssetBalance = IERC20(asset).balanceOf(address(this)) - amount;
 
-        // Execute each swap step sequentially.
-        // The first step receives `amount` of `asset` as input.
         uint256 currentAmount = amount;
-
         for (uint256 i = 0; i < steps.length; i++) {
             currentAmount = _executeStep(steps[i], currentAmount);
         }
 
-        // ── Profit check ──────────────────────────────────────────────────────
-        uint256 finalAssetBalance = IERC20(asset).balanceOf(address(this));
-        uint256 amountReturned = finalAssetBalance - startingAssetBalance;
         uint256 repay = amount + premium;
+        uint256 amountReturned = IERC20(asset).balanceOf(address(this)) - startingAssetBalance;
         require(amountReturned >= repay, "NFR: arb not profitable");
-        uint256 profit = amountReturned - repay;
+        profit = amountReturned - repay;
         require(profit >= minProfit, "NFR: profit below floor");
 
-        // ── Repay Aave ────────────────────────────────────────────────────────
-        IERC20(asset).forceApprove(aavePool, repay);
         // Aave pulls repay from this contract; remaining profit stays here.
-
-        emit FlashExecuted(asset, amount, profit, steps.length);
-        return true;
+        IERC20(asset).forceApprove(aavePool, repay);
     }
 
     // ── Internal: dispatch swap by DEX type ───────────────────────────────────
@@ -261,6 +323,11 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
     function _executeStep(SwapStep memory s, uint256 amountIn)
         internal returns (uint256 amountOut)
     {
+        // Enforce minimum deadline buffer to prevent front-running near expiry
+        require(
+            s.deadline == 0 || s.deadline >= block.timestamp + minDeadlineBuffer,
+            "NFR: deadline too close"
+        );
         if (s.dex == DEX_UNI_V3) {
             return _swapUniV3(s, amountIn);
         } else if (s.dex == DEX_SUSHI_V2 || s.dex == DEX_CAMELOT) {
@@ -339,14 +406,14 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
     function _swapCurve(SwapStep memory s, uint256 amountIn)
         internal returns (uint256 amountOut)
     {
-        IERC20(s.tokenIn).approve(s.router, amountIn);
+        IERC20(s.tokenIn).forceApprove(s.router, amountIn);
         amountOut = _callCurveExchange(s, amountIn);
     }
 
     function _swapBalancer(SwapStep memory s, uint256 amountIn)
         internal returns (uint256 amountOut)
     {
-        IERC20(s.tokenIn).approve(s.router, amountIn);
+        IERC20(s.tokenIn).forceApprove(s.router, amountIn);
         IBalancerVault.SingleSwap memory swap = IBalancerVault.SingleSwap({
             poolId:   s.balancerPoolId,
             kind:     IBalancerVault.SwapKind.GIVEN_IN,
@@ -367,15 +434,15 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
     // ── Admin ─────────────────────────────────────────────────────────────────
 
     /// Withdraw any ERC-20 token (profit or stuck tokens) to owner.
-    function withdraw(address token) external onlyOwner {
+    function withdraw(address token) external onlyOwner nonReentrant {
         uint256 bal = IERC20(token).balanceOf(address(this));
         require(bal > 0, "NFR: nothing to withdraw");
-        IERC20(token).transfer(owner, bal);
+        IERC20(token).safeTransfer(owner, bal);
         emit ProfitWithdrawn(token, owner, bal);
     }
 
     /// Sweep native ETH sent accidentally.
-    function withdrawEth() external onlyOwner {
+    function withdrawEth() external onlyOwner nonReentrant {
         uint256 bal = address(this).balance;
         require(bal > 0, "NFR: no ETH");
         (bool ok, ) = payable(owner).call{value: bal}("");

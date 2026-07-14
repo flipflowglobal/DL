@@ -61,6 +61,20 @@ from engine.execution.executor     import Executor
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
+# ── ANSI colour helpers (matches flashloan_terminal.py / termux-run.sh) ──────
+
+_BOLD    = "\033[1m"
+_GREEN   = "\033[92m"
+_RED     = "\033[91m"
+_YELLOW  = "\033[93m"
+_DIM     = "\033[2m"
+_RESET   = "\033[0m"
+
+
+def _c(text: str, colour: str) -> str:
+    return f"{colour}{text}{_RESET}"
+
+
 def _load_wallet_address() -> str:
     vault = os.path.join(os.path.dirname(__file__), "vault", "wallet.json")
     if os.path.exists(vault):
@@ -77,17 +91,19 @@ def _banner(live: bool, flash: bool = False) -> None:
     else:
         mode = "PAPER TRADING"
     print()
-    print("  ╔══════════════════════════════════════════════════╗")
-    print(f"  ║  AUREON Trading Bot  —  {mode:<24}║")
-    print("  ╚══════════════════════════════════════════════════╝")
-    print(f"  Wallet  : {_load_wallet_address()}")
-    print(f"  Interval: {TRADE_INTERVAL}s  |  Trade size: {TRADE_SIZE_ETH} ETH")
-    print(f"  Min profit: ${MIN_PROFIT_USD}  |  Gas budget: ${GAS_BUDGET_USD}")
+    print(_c("  ╔══════════════════════════════════════════════════════════════╗", _RED))
+    print(_c(f"  ║   D.L Platform Trading Bot  —  {mode:<30}║", _RED))
+    print(_c("  ╚══════════════════════════════════════════════════════════════╝", _RED))
+    print()
+    print(f"  {_c('Wallet', _BOLD)}   : {_load_wallet_address()}")
+    print(f"  {_c('Interval', _BOLD)} : {TRADE_INTERVAL}s  |  Trade size: {TRADE_SIZE_ETH} ETH")
+    print(f"  {_c('Min P&L', _BOLD)}  : ${MIN_PROFIT_USD}  |  Gas budget: ${GAS_BUDGET_USD}")
     if flash:
-        print(f"  Flash borrow: {FLASH_LOAN_AMOUNT_ETH} ETH  |  DRY_RUN={DRY_RUN}")
+        print(f"  {_c('Borrow', _BOLD)}   : {FLASH_LOAN_AMOUNT_ETH} ETH")
+    print(f"  {_c('DRY_RUN', _BOLD)}  : {_c('ON — no transactions broadcast', _GREEN) if DRY_RUN else _c('OFF — LIVE MODE', _RED)}")
     print()
     if live or flash:
-        print("  *** LIVE MODE — real funds will be used ***")
+        print(_c("  *** LIVE MODE — real funds will be used ***", _YELLOW))
         confirm = input("  Type YES to confirm: ").strip()
         if confirm != "YES":
             print("  Aborted.")
@@ -108,10 +124,13 @@ def run(live: bool = False, flash: bool = False) -> None:
     risk      = RiskManager(
         max_daily_trades=int(os.getenv("MAX_DAILY_TRADES", "20")),
         max_position_usd=float(os.getenv("MAX_POSITION_USD", "2000")),
+        max_drawdown_pct=float(os.getenv("MAX_DRAWDOWN_PCT", "0.20")),
     )
     strategy  = MeanReversionStrategy(
         window=int(os.getenv("STRATEGY_WINDOW", "12")),
         threshold=float(os.getenv("STRATEGY_THRESHOLD", "0.015")),
+        require_mean_reversion=os.getenv("STRATEGY_REQUIRE_MEAN_REVERSION", "true").lower()
+        in ("1", "true", "yes"),
     )
     arb       = ArbitrageScanner(rpc_url=rpc_url)
     liquidity = LiquidityMonitor()
@@ -129,6 +148,15 @@ def run(live: bool = False, flash: bool = False) -> None:
         private_key = os.getenv("PRIVATE_KEY")
         if not private_key:
             print("  ERROR: PRIVATE_KEY not set — run setup_wallet.py first")
+            sys.exit(1)
+        from config import is_placeholder_key
+        if is_placeholder_key(private_key):
+            print(
+                "  ERROR: PRIVATE_KEY is a publicly-known test key "
+                "(Hardhat/Anvil default or all-zero/all-f placeholder). "
+                "Anything sent to this wallet is instantly stealable. "
+                "Run setup_wallet.py to generate a real wallet."
+            )
             sys.exit(1)
         wallet = WalletConfig(private_key, rpc_url)
         print(f"  [LIVE] Wallet connected: {wallet.address}")
@@ -184,6 +212,7 @@ def run(live: bool = False, flash: bool = False) -> None:
             time.sleep(TRADE_INTERVAL)
             continue
         print(f"  ETH/USD  : ${eth_price:,.2f}")
+        portfolio.record_equity_point()
 
         # 2. DEX liquidity check
         dex_price = liquidity.get_price()
@@ -214,12 +243,22 @@ def run(live: bool = False, flash: bool = False) -> None:
                 est_profit_pct = (nexus_result.profit_ratio - 1.0) * 100.0
                 est_profit_usd = est_profit_pct / 100.0 * FLASH_LOAN_AMOUNT_ETH * eth_price
                 print(f"  FLASH ARB: cycle={nexus_result.cycle} profit={est_profit_pct:.3f}%  est ${est_profit_usd:.2f}")
-                if est_profit_usd >= MIN_PROFIT_USD and risk.can_trade():
+                if est_profit_usd >= MIN_PROFIT_USD and risk.can_trade(equity_curve=portfolio.equity_values()):
                     try:
+                        # On-chain profit floor (WETH wei): require realised
+                        # net profit to be at least half the off-chain estimate
+                        # so a trade whose edge has been eroded by MEV between
+                        # detection and execution reverts on-chain instead of
+                        # burning gas for ~0 gain. The flash-borrowed asset is
+                        # WETH, so the floor is denominated in WETH wei.
+                        min_profit_wei = int(
+                            (est_profit_usd / max(eth_price, 1e-9)) * 1e18 * 0.5
+                        )
                         receipt = flash_executor.execute_from_result(
                             nexus_result,
                             borrow_amount_eth=FLASH_LOAN_AMOUNT_ETH,
                             dry_run=DRY_RUN,
+                            min_profit_wei=max(min_profit_wei, 0),
                         )
                         if receipt and hasattr(receipt, "tx_hash"):
                             portfolio.log_trade("FLASH_ARB", eth_price, FLASH_LOAN_AMOUNT_ETH, receipt.tx_hash)
@@ -242,7 +281,7 @@ def run(live: bool = False, flash: bool = False) -> None:
                       f"→ sell {opp['sell_on']} @ ${opp['sell_price']:.2f} "
                       f"| spread {opp['spread_pct']:.3f}% | est ${est_profit:.2f}")
 
-                if est_profit >= MIN_PROFIT_USD and risk.can_trade():
+                if est_profit >= MIN_PROFIT_USD and risk.can_trade(equity_curve=portfolio.equity_values()):
                     if live:
                         gas_cost = executor.estimate_gas_usd()
                         if gas_cost <= GAS_BUDGET_USD:
@@ -252,6 +291,7 @@ def run(live: bool = False, flash: bool = False) -> None:
                                     amount_eth=TRADE_SIZE_ETH,
                                     slippage=0.005,
                                     expected_usdc=opp["buy_price"] * TRADE_SIZE_ETH,
+                                    dry_run=DRY_RUN,
                                 )
                                 portfolio.log_trade("ARB_BUY", eth_price, TRADE_SIZE_ETH, tx)
                                 risk.record_trade()
@@ -265,9 +305,11 @@ def run(live: bool = False, flash: bool = False) -> None:
             else:
                 # 5. Strategy signal (mean-reversion)
                 signal_val = strategy.signal(eth_price)
-                print(f"  SIGNAL   : {signal_val}")
+                half_life = strategy.half_life()
+                hl_display = f"{half_life:.1f} ticks" if half_life else "n/a"
+                print(f"  SIGNAL   : {signal_val}  (OU half-life: {hl_display})")
 
-                if not risk.can_trade():
+                if not risk.can_trade(equity_curve=portfolio.equity_values()):
                     print("  [RISK] Daily trade limit reached — holding")
                 elif signal_val == "BUY" and portfolio.balance_usd >= eth_price * TRADE_SIZE_ETH:
                     if live:
@@ -278,6 +320,7 @@ def run(live: bool = False, flash: bool = False) -> None:
                                     amount_eth=TRADE_SIZE_ETH,
                                     slippage=0.005,
                                     expected_usdc=eth_price * TRADE_SIZE_ETH * 0.995,
+                                    dry_run=DRY_RUN,
                                 )
                                 portfolio.log_trade("BUY", eth_price, TRADE_SIZE_ETH, tx)
                                 risk.record_trade()
@@ -295,6 +338,7 @@ def run(live: bool = False, flash: bool = False) -> None:
                                 amount_usdc=usdc_amount,
                                 slippage=0.005,
                                 expected_eth=TRADE_SIZE_ETH * 0.995,
+                                dry_run=DRY_RUN,
                             )
                             portfolio.log_trade("SELL", eth_price, TRADE_SIZE_ETH, tx)
                             risk.record_trade()
@@ -320,6 +364,16 @@ def run(live: bool = False, flash: bool = False) -> None:
     print(f"  ETH balance : {final['balance_eth']:.6f}")
     print(f"  Total P&L   : ${final['pnl_usd']:+.2f}")
     print(f"  Trades      : {final['trade_count']}")
+
+    # Annualize assuming one equity sample per scan cycle (periods_per_year =
+    # seconds/year ÷ SCAN_INTERVAL). Metrics are only meaningful with several
+    # equity samples — reported anyway so partial runs still show something.
+    periods_per_year = (365.25 * 24 * 3600) / max(TRADE_INTERVAL, 1)
+    perf = portfolio.performance_metrics(periods_per_year=periods_per_year)
+    print(f"  Sharpe ratio : {perf['sharpe_ratio']:.3f}")
+    print(f"  Sortino ratio: {perf['sortino_ratio']:.3f}")
+    print(f"  Max drawdown : {perf['max_drawdown_pct']:.2f}%")
+    print(f"  Win rate     : {perf['win_rate_pct']:.1f}%")
     print()
     portfolio.save_trade_log()
     print("  Trade log saved → vault/trade_log.json")

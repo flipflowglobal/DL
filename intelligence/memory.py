@@ -42,11 +42,19 @@ class Memory:
         self._db: Optional[aiosqlite.Connection] = None
 
     async def _get_db(self) -> aiosqlite.Connection:
-        """Return the persistent connection, creating it if needed."""
-        if self._db is None:
-            self._db = await aiosqlite.connect(self.db_path)
-            await self._db.execute(_CREATE_TABLE_SQL)
-            await self._db.commit()
+        """Return the persistent connection, recreating it if the previous one died."""
+        if self._db is not None:
+            try:
+                # Lightweight liveness check — will raise if connection is closed
+                await self._db.execute("SELECT 1")
+                return self._db
+            except Exception:
+                logger.warning("Memory DB connection lost, reconnecting")
+                self._db = None
+
+        self._db = await aiosqlite.connect(self.db_path)
+        await self._db.execute(_CREATE_TABLE_SQL)
+        await self._db.commit()
         return self._db
 
     async def init_db(self) -> None:

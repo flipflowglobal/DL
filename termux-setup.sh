@@ -1,173 +1,256 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # ─────────────────────────────────────────────────────────────────────────────
-# AUREON — Termux / Android Setup
-# Usage:  bash termux-setup.sh
+# D.L Platform — Termux / Android Full Setup
 #
-# This script sets up the project for testing on Android Termux.
-# It installs only the packages and Python dependencies that work on Android;
-# platform-incompatible extras (uvloop, py-solc-x, playwright) are skipped.
-# All other platforms (Linux desktop, macOS, Windows/WSL) should use deploy.sh
-# or follow the README instead.
+# Run bash termux-dependencies.sh FIRST (system packages + heavy pip builds),
+# then this script (venv, engine cleanup, .env, wallet, smoke test).
+#
+# Usage:
+#   bash termux-setup.sh              # interactive (prompts for optional steps)
+#   bash termux-setup.sh -y           # non-interactive (accept all defaults)
+#   bash termux-setup.sh --skip-tests
+#   bash termux-setup.sh -y --skip-cython --skip-solidity
+#
+# Flags:
+#   -y / --yes          non-interactive: skip all optional prompts
+#   --skip-cython       skip the engine cleanup step (stale-.so removal)
+#   --skip-solidity     skip Solidity compiler test
+#   --skip-tests        skip the verification step at the end
+#   --venv PATH         virtual-env path (default: venv)
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m'
+GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; CYAN='\033[0;36m'
+BOLD='\033[1m'; NC='\033[0m'
+info()  { echo -e "${GREEN}[AUREON]${NC} $*"; }
+warn()  { echo -e "${YELLOW}[ WARN ]${NC} $*"; }
+die()   { echo -e "${RED}[ERROR]${NC} $*"; exit 1; }
+step()  { echo -e "\n${CYAN}${BOLD}── Step ${STEP_N}/${STEP_TOTAL}: $* ──${NC}"; STEP_N=$((STEP_N+1)); }
 
-info() { echo -e "${GREEN}[AUREON]${NC} $*"; }
-warn() { echo -e "${YELLOW}[WARN]${NC}  $*"; }
-die()  { echo -e "${RED}[ERROR]${NC} $*"; exit 1; }
+STEP_N=1; STEP_TOTAL=12
 
-# ── Guard: Termux only ────────────────────────────────────────────────────────
+# ── Argument parsing ──────────────────────────────────────────────────────────
+YES=0; SKIP_CYTHON=0; SKIP_SOLIDITY=0; SKIP_TESTS=0; VENV_PATH="venv"
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -y|--yes)           YES=1 ;;
+        --skip-cython)      SKIP_CYTHON=1 ;;
+        --skip-solidity)    SKIP_SOLIDITY=1 ;;
+        --skip-tests)       SKIP_TESTS=1 ;;
+        --venv)             shift; VENV_PATH="$1" ;;
+        *) warn "Unknown flag: $1" ;;
+    esac
+    shift
+done
+
+ask() {
+    local prompt="$1"
+    if [[ $YES -eq 1 ]]; then echo -e "  ${prompt} [auto: N]"; return 1; fi
+    read -rp "  ${prompt} [y/N] " ans
+    [[ "${ans,,}" == "y" ]]
+}
+ask_y() {
+    local prompt="$1"
+    if [[ $YES -eq 1 ]]; then echo -e "  ${prompt} [auto: Y]"; return 0; fi
+    read -rp "  ${prompt} [Y/n] " ans
+    [[ "${ans,,}" != "n" ]]
+}
+
+# ── Guard ─────────────────────────────────────────────────────────────────────
 if [[ -z "${TERMUX_VERSION:-}" ]] && ! command -v pkg &>/dev/null; then
-    warn "This script is intended for Android Termux."
-    warn "On other platforms run:  bash deploy.sh"
-    read -rp "Continue anyway? [y/N] " ans
-    [[ "${ans,,}" == "y" ]] || exit 0
+    warn "Designed for Android Termux. On Linux/macOS use: bash deploy.sh"
+    ask "Continue on non-Termux platform?" || exit 0
 fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_ROOT"
 
 echo
-echo "  ╔══════════════════════════════════════════════╗"
-echo "  ║   AUREON  —  Termux / Android Setup          ║"
-echo "  ╚══════════════════════════════════════════════╝"
+echo -e "  ${RED}${BOLD}╔══════════════════════════════════════════════════════════════╗${NC}"
+echo -e "  ${RED}${BOLD}║   D.L Platform  —  Termux / Android Full Setup               ║${NC}"
+echo -e "  ${RED}${BOLD}╚══════════════════════════════════════════════════════════════╝${NC}"
 echo
 
-# ── 1. Install Termux system packages ─────────────────────────────────────────
-info "Updating package index …"
-pkg update -y
+# ── Step 1: System packages ───────────────────────────────────────────────────
+step "System packages"
+info "Updating Termux package index …"
+pkg update -y 2>/dev/null || warn "pkg update had warnings — continuing"
 
-info "Installing required system packages …"
-# python   — interpreter
-# clang    — C compiler (Cython, native extensions)
-# make     — build tool
-# libffi   — needed by cffi / web3
-# openssl  — TLS for requests / httpx / web3
+info "Installing required packages …"
 pkg install -y python clang make libffi openssl
 
-info "System packages ready"
+info "Installing optional packages (best-effort) …"
+for p in git curl wget rust cmake pkg-config libjpeg-turbo zlib sqlite openssh tmux; do
+    pkg install -y "$p" 2>/dev/null && info "  + $p" || warn "  - $p unavailable, skipping"
+done
 
-# ── 2. Check Python version ────────────────────────────────────────────────────
-PYTHON=$(command -v python3 || command -v python || die "Python not found after pkg install")
+# ── Step 2: Python version ────────────────────────────────────────────────────
+step "Python version check"
+PYTHON=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || die "Python not found after pkg install")
 PY_VER=$("$PYTHON" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
 PY_MAJ=$(echo "$PY_VER" | cut -d. -f1)
 PY_MIN=$(echo "$PY_VER" | cut -d. -f2)
+[[ $PY_MAJ -ge 3 && $PY_MIN -ge 10 ]] || die "Python 3.10+ required (found $PY_VER). Try: pkg install python"
+info "Python $PY_VER — OK"
 
-if [[ $PY_MAJ -lt 3 || ( $PY_MAJ -eq 3 && $PY_MIN -lt 10 ) ]]; then
-    die "Python 3.10+ required (found $PY_VER). Termux may ship an older build; try: pkg install python"
+# ── Step 3: Virtual environment ───────────────────────────────────────────────
+step "Virtual environment ($VENV_PATH)"
+if [[ ! -d "$VENV_PATH" ]]; then
+    info "Creating venv at $VENV_PATH …"
+    # --system-site-packages: reuse the heavy numpy build already installed by
+    # termux-dependencies.sh, and pkg-installed psutil, instead of rebuilding
+    # them from source inside an isolated venv (slow on-device).
+    "$PYTHON" -m venv --system-site-packages "$VENV_PATH" \
+        || "$PYTHON" -m venv "$VENV_PATH" \
+        || die "venv creation failed. Try: pkg install python"
 fi
-info "Python $PY_VER found"
+# shellcheck source=/dev/null
+source "$VENV_PATH/bin/activate"
+PYTHON="$(pwd)/$VENV_PATH/bin/python"
+PIP="$(pwd)/$VENV_PATH/bin/pip"
+info "venv active: $(which python)"
 
-# ── 3. Upgrade pip ────────────────────────────────────────────────────────────
-info "Upgrading pip …"
-"$PYTHON" -m pip install --upgrade pip --quiet
+# ── Step 4: pip / build tools ─────────────────────────────────────────────────
+step "pip + build tools"
+# Termux blocks 'pip install --upgrade pip' on the system pip (python-pip package).
+# Inside a venv the pip is independent and upgrade is always allowed.
+# The || guard here is a safety net in case the venv pip is also restricted.
+"$PIP" install --upgrade pip setuptools wheel --quiet || {
+    warn "pip upgrade blocked — using current version (this is fine on Termux)"
+    "$PIP" install setuptools wheel --quiet 2>/dev/null || true
+}
+info "pip $("$PIP" --version | awk '{print $2}') — ready"
 
-# ── 4. Install Python dependencies ───────────────────────────────────────────
-info "Installing Python dependencies (Termux profile) …"
-# requirements-termux.txt excludes uvloop and py-solc-x which have no Android
-# ARM64 support; all other core packages are Android-compatible.
-"$PYTHON" -m pip install --quiet -r requirements-termux.txt
-info "Python dependencies installed"
+# ── Step 5: Python dependencies ───────────────────────────────────────────────
+step "Python dependencies"
+info "Installing requirements-termux.txt …"
+"$PIP" install -r requirements-termux.txt
 
-# ── 5. Solidity compiler (compiler.py resilient 4-layer chain) ───────────────
-# compiler.py supports ARM64 natively with a 4-layer fallback chain:
-#   Layer 1: py-solc-x + auto ARM64 binary injection
-#   Layer 2: Direct ARM64 solc binary download
-#   Layer 3: Remix online API (no binary needed)
-#   Layer 4: Embedded verified bytecode (offline, always works)
-info "Verifying Solidity compiler support …"
-if "$PYTHON" -c "import solcx; print('py-solc-x', solcx.__version__)" 2>/dev/null; then
-    info "py-solc-x installed — Layer 1 (ARM64 solc) available"
+info "Installing supplemental packages (numpy, aiohttp, rich) …"
+"$PIP" install "numpy>=1.24.0" "aiohttp>=3.9.0" "rich>=13.0.0" --quiet
+info "All Python dependencies installed"
+
+# ── Step 6: Engine modules (pure Python) ─────────────────────────────────────
+step "Engine modules"
+if [[ $SKIP_CYTHON -eq 1 ]]; then
+    info "Skipped via --skip-cython flag"
 else
-    warn "py-solc-x not installed — compiler.py will use Layers 2–4"
-    warn "  Layer 2: Direct ARM64 solc download"
-    warn "  Layer 3: Remix online API (requires internet)"
-    warn "  Layer 4: Embedded verified bytecode (always works)"
-fi
-echo
-read -rp "  Test compile FlashLoanArbitrage contract? (optional) [y/N] " COMPILE_ANS
-if [[ "${COMPILE_ANS,,}" == "y" ]]; then
-    info "Compiling FlashLoanArbitrage (compile-only, no deploy) …"
-    "$PYTHON" compiler.py --compile-only \
-        && info "Solidity compilation succeeded" \
-        || warn "Solidity compilation used fallback — check output above"
-else
-    info "Skipping compile test — run 'python compiler.py --compile-only' anytime"
+    # The engine runs as pure Python. setup_cython.py compiles nothing now; it
+    # only removes any stale compiled .so left by an older checkout — those
+    # shadow the maintained .py modules and cause signature/import errors
+    # (e.g. RiskManager __cinit__() got an unexpected keyword 'max_drawdown_pct').
+    # Fast and safe.
+    "$PYTHON" setup_cython.py \
+        && info "Engine ready (pure Python; cleaned stale compiled modules if any)" \
+        || warn "Engine cleanup hit an issue — pure-Python modules still work"
 fi
 
-# ── 6. Optional: compile Cython extensions ───────────────────────────────────
-# The .pyx hot-path modules (portfolio, risk_manager, mean_reversion) fall back
-# to pure-Python equivalents when the .so files are absent, so this step is
-# optional on Termux.  Uncomment or answer 'y' to compile them.
-echo
-read -rp "  Compile Cython hot-path modules? (optional, needs ~2 min) [y/N] " CYTHON_ANS
-if [[ "${CYTHON_ANS,,}" == "y" ]]; then
-    info "Installing Cython …"
-    "$PYTHON" -m pip install --quiet "cython>=3.0.0"
-    info "Compiling Cython extensions …"
-    "$PYTHON" setup_cython.py build_ext --inplace \
-        && info "Cython extensions compiled successfully" \
-        || warn "Cython compilation failed — pure-Python fallbacks will be used"
+# ── Step 7: Solidity compiler ─────────────────────────────────────────────────
+step "Solidity compiler (4-layer ARM64 chain)"
+if [[ $SKIP_SOLIDITY -eq 1 ]]; then
+    info "Skipped via --skip-solidity flag"
 else
-    info "Skipping Cython compilation (pure-Python fallbacks active)"
+    if "$PIP" install "py-solc-x>=2.0.0" --quiet 2>/dev/null; then
+        info "py-solc-x installed — Layer 1 (ARM64 binary auto-inject) active"
+    else
+        warn "py-solc-x unavailable on this device"
+        warn "compiler.py will use: Layer 2 (ARM64 download) → Layer 3 (Remix API) → Layer 4 (embedded bytecode)"
+    fi
+
+    if ask "Run a Solidity compile smoke-test now? (optional)"; then
+        "$PYTHON" compiler.py --compile-only \
+            && info "Solidity compile OK" \
+            || warn "Compile test used fallback — that is normal on ARM64"
+    else
+        info "Skipped — run anytime: python compiler.py --compile-only"
+    fi
 fi
 
-# ── 7. Create required directories ────────────────────────────────────────────
-mkdir -p vault logs build/solidity DL_SYSTEM/data DL_SYSTEM/logs
+# ── Step 8: Directory structure ───────────────────────────────────────────────
+step "Directory structure"
+mkdir -p vault logs build/solidity DL_SYSTEM/data DL_SYSTEM/logs nexus_arb/data scripts
 info "Directories created"
 
-# ── 8. Set up .env ────────────────────────────────────────────────────────────
+# ── Step 9: .env configuration ────────────────────────────────────────────────
+step ".env configuration"
 if [[ ! -f .env ]]; then
-    cp .env.example .env
-    warn ".env created from .env.example — edit it with your RPC_URL before running"
+    SRC=".env.example"
+    [[ -f .env.termux ]] && SRC=".env.termux"
+    cp "$SRC" .env
+    info ".env created from $SRC"
+    warn "Edit before going live:  nano .env"
+    warn "Minimum required fields: RPC_URL, PRIVATE_KEY, WALLET_ADDRESS"
 else
     info ".env already exists"
 fi
 
-# ── 9. Wallet setup ───────────────────────────────────────────────────────────
+# ── Step 10: File permissions ──────────────────────────────────────────────────
+step "Securing sensitive files"
+chmod 700 vault
+[[ -f .env ]]              && chmod 600 .env
+[[ -f vault/wallet.json ]] && chmod 600 vault/wallet.json
+info "vault/ → 700, .env → 600"
+
+# ── Step 11: Wallet setup ─────────────────────────────────────────────────────
+step "Wallet"
 if [[ ! -f vault/wallet.json ]]; then
-    info "No wallet found — running wallet setup …"
-    "$PYTHON" setup_wallet.py
+    if ask_y "Generate new wallet? (saves to vault/wallet.json)"; then
+        "$PYTHON" setup_wallet.py
+        [[ -f vault/wallet.json ]] && chmod 600 vault/wallet.json
+    else
+        info "Skipped — run anytime: python setup_wallet.py"
+    fi
 else
-    ADDR=$("$PYTHON" -c "import json; d=json.load(open('vault/wallet.json')); print(d['address'])" 2>/dev/null || echo "unknown")
+    ADDR=$("$PYTHON" -c "import json; d=json.load(open('vault/wallet.json')); print(d.get('address','?'))" 2>/dev/null || echo "?")
     info "Existing wallet: $ADDR"
 fi
 
-# ── 10. Run smoke tests ────────────────────────────────────────────────────────
-info "Running test suite …"
-if "$PYTHON" -m pytest --tb=short -q; then
-    info "All tests passed"
+# ── Step 12: Verification ─────────────────────────────────────────────────────
+step "Verification"
+if [[ $SKIP_TESTS -eq 1 ]]; then
+    info "Skipped via --skip-tests flag"
+elif [[ -d tests ]]; then
+    info "tests/ found — running pytest …"
+    "$PYTHON" -m pytest --tb=short -q \
+        && info "All tests passed" \
+        || warn "Some tests failed — review output above. Most features still work."
 else
-    warn "Some tests failed — review output above before going live"
+    info "No tests/ directory in this checkout (removed to keep the Termux build"
+    info "lean) — running the dependency + module smoke test instead …"
+    "$PYTHON" scripts/smoke_test.py \
+        && info "Smoke test passed — all dependencies and modules import cleanly" \
+        || warn "Smoke test found issues — review output above, then re-run: python scripts/smoke_test.py"
 fi
 
-# ── 11. Done ──────────────────────────────────────────────────────────────────
+# ── Done ──────────────────────────────────────────────────────────────────────
 echo
-echo "  ╔══════════════════════════════════════════════╗"
-echo "  ║      Setup complete!                         ║"
-echo "  ╚══════════════════════════════════════════════╝"
+echo -e "  ${RED}${BOLD}╔══════════════════════════════════════════════════════════════╗${NC}"
+echo -e "  ${RED}${BOLD}║   Setup complete — D.L Platform ready on Android / Termux    ║${NC}"
+echo -e "  ${RED}${BOLD}╚══════════════════════════════════════════════════════════════╝${NC}"
 echo
-echo "  Running in Termux (Android) — platform notes:"
-echo "    • uvloop disabled     → asyncio fallback (slightly slower, fully functional)"
-echo "    • Solidity compiler   → compiler.py supports ARM64 (4-layer fallback chain)"
-echo "    • playwright skipped  → DL_SYSTEM quest automation unavailable"
-echo "    • Docker unavailable  → use direct Python commands instead"
+echo "  Activate venv each new Termux session:"
+echo "    source $REPO_ROOT/$VENV_PATH/bin/activate"
 echo
-echo "  Next steps:"
-echo "    1. Edit .env  →  set RPC_URL (Alchemy / Infura endpoint)"
-echo "    2. Paper trade (safe — no real funds):"
-echo "         python trade.py"
-echo "    3. Compile & deploy flash loan contract:"
-echo "         python compiler.py --compile-only       # compile only"
-echo "         python compiler.py                      # compile + deploy"
-echo "    4. Run flash loan terminal:"
-echo "         python flashloan_terminal.py"
-echo "    5. FastAPI server:"
-echo "         uvicorn main:app --host 0.0.0.0 --port 8010"
+echo "  Quick-launch:"
+echo "    bash termux-run.sh                      # interactive menu"
+echo "    python trade.py                         # paper trading"
+echo "    python flashloan_terminal.py            # flash loan terminal"
+echo "    python flashloan_terminal.py --auto     # continuous arb scan"
+echo "    python check_balance.py                 # check wallet balance"
+echo "    uvicorn main:app --host 0.0.0.0 --port 8000"
+echo "    python -m kernel.watchdog_kernel        # full 174-agent kernel"
 echo
-echo "  Full flash loan guide:  TERMUX_FLASHLOAN_GUIDE.md"
+echo "  Re-verify anytime:"
+echo "    python scripts/smoke_test.py"
+echo
+echo "  Config: nano .env"
+echo "  Guide:  cat TERMUX_FLASHLOAN_GUIDE.md"
+echo "  Quick reference: cat TERMUX_QUICK_REFERENCE.md"
+echo
+echo "  Platform limits:"
+echo "    uvloop:     disabled → asyncio (fully functional)"
+echo "    Engine:     pure Python (no Cython build needed)"
+echo "    Solidity:   4-layer fallback (works offline)"
+echo "    Docker:     unavailable — use Python directly"
+echo "    playwright: unavailable — DL_SYSTEM quest automation skipped"
 echo

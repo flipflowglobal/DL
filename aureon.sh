@@ -1,7 +1,9 @@
 #!/bin/bash
+set -euo pipefail
 
 SERVER_LOG="aureon.log"
 PID_FILE="aureon.pid"
+
 
 start() {
     if [ -f "$PID_FILE" ]; then
