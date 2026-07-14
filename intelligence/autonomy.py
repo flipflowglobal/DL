@@ -35,9 +35,11 @@ load_dotenv()
 
 logger = logging.getLogger("aureon.agent")
 
+from config import cfg
+
 CYCLE_INTERVAL = int(os.getenv("SCAN_INTERVAL",   "30"))
-TRADE_SIZE_ETH = float(os.getenv("TRADE_SIZE_ETH", "0.05"))
-MIN_PROFIT_USD = float(os.getenv("MIN_PROFIT_USD", "2.0"))
+TRADE_SIZE_ETH = cfg.TRADE_SIZE_ETH
+MIN_PROFIT_USD = cfg.MIN_PROFIT_USD
 
 
 class AgentLoop:

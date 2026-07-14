@@ -16,6 +16,34 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# Post-process .env to detect multiple RPC_URL entries and register them as fallbacks
+try:
+    _env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if os.path.exists(_env_path):
+        with open(_env_path, "r", encoding="utf-8") as f:
+            _rpc_urls = []
+            for line in f:
+                line = line.strip()
+                # Skip comments or empty lines
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("RPC_URL="):
+                    val = line.split("=", 1)[1].strip()
+                    if val.startswith(('"', "'")) and val.endswith(val[0]):
+                        val = val[1:-1]
+                    if val and val not in _rpc_urls:
+                        _rpc_urls.append(val)
+            if _rpc_urls:
+                os.environ["RPC_URL"] = _rpc_urls[0]
+                if len(_rpc_urls) > 1:
+                    existing_fallbacks = [u.strip() for u in os.getenv("RPC_FALLBACK_URLS", "").split(",") if u.strip()]
+                    for u in _rpc_urls[1:]:
+                        if u not in existing_fallbacks:
+                            existing_fallbacks.append(u)
+                    os.environ["RPC_FALLBACK_URLS"] = ",".join(existing_fallbacks)
+except Exception:
+    pass
+
 # Private keys that are publicly known (Hardhat/Anvil/Ganache default test
 # accounts, or an all-zero/all-f placeholder). Using one of these on mainnet
 # means anything sent to the wallet is instantly drainable by anyone —
@@ -32,6 +60,17 @@ _KNOWN_TEST_PRIVATE_KEYS = {
 def is_placeholder_key(key: str) -> bool:
     normalized = key.strip().lower().removeprefix("0x")
     return normalized in _KNOWN_TEST_PRIVATE_KEYS
+
+
+def _safe_float(val: Optional[str], default: float) -> float:
+    if val is None:
+        return default
+    # Replace common typos like letter 'o' or 'O' with '0'
+    cleaned = val.strip().lower().replace("o", "0")
+    try:
+        return float(cleaned)
+    except ValueError:
+        return default
 
 
 class _Config:
@@ -52,25 +91,25 @@ class _Config:
     TX_CONFIRM_TIMEOUT: int   = int(os.getenv("TX_CONFIRM_TIMEOUT",  "120"))
     TX_BUMP_TIMEOUT:    int   = int(os.getenv("TX_BUMP_TIMEOUT",     "45"))
     MAX_GAS_LIMIT:      int   = int(os.getenv("MAX_GAS_LIMIT",       "500000"))
-    GAS_FEE_BUFFER:     float = float(os.getenv("GAS_FEE_BUFFER_MULTIPLIER", "1.15"))
+    GAS_FEE_BUFFER:     float = _safe_float(os.getenv("GAS_FEE_BUFFER_MULTIPLIER"), 1.15)
 
     # ── Trading parameters ────────────────────────────────────────────────────
-    TRADE_SIZE_ETH:   float = float(os.getenv("TRADE_SIZE_ETH",   "0.05"))
+    TRADE_SIZE_ETH:   float = _safe_float(os.getenv("TRADE_SIZE_ETH"),   0.05)
     SCAN_INTERVAL:    int   = int(os.getenv("SCAN_INTERVAL",      "30"))
-    MIN_PROFIT_USD:   float = float(os.getenv("MIN_PROFIT_USD",   "0.01"))  # as low as 1 cent
-    GAS_BUDGET_USD:   float = float(os.getenv("GAS_BUDGET_USD",   "5.0"))
-    INITIAL_USD:      float = float(os.getenv("INITIAL_USD",      "10000"))
+    MIN_PROFIT_USD:   float = _safe_float(os.getenv("MIN_PROFIT_USD"),   0.01)  # as low as 1 cent
+    GAS_BUDGET_USD:   float = _safe_float(os.getenv("GAS_BUDGET_USD"),   5.0)
+    INITIAL_USD:      float = _safe_float(os.getenv("INITIAL_USD"),      10000.0)
     MAX_DAILY_TRADES: int   = int(os.getenv("MAX_DAILY_TRADES",   "20"))
-    MAX_POSITION_USD: float = float(os.getenv("MAX_POSITION_USD", "2000"))
+    MAX_POSITION_USD: float = _safe_float(os.getenv("MAX_POSITION_USD"), 2000.0)
 
     # ── Flash loan parameters ──────────────────────────────────────────────────
-    FLASH_LOAN_AMOUNT_ETH: float = float(os.getenv("FLASH_LOAN_AMOUNT_ETH", "1.0"))
-    FLASH_LOAN_MIN_USD:    float = float(os.getenv("FLASH_LOAN_MIN_USD",    "50000"))   # $50,000 minimum
-    FLASH_LOAN_MAX_USD:    float = float(os.getenv("FLASH_LOAN_MAX_USD",    "500000000"))  # $500M maximum
+    FLASH_LOAN_AMOUNT_ETH: float = _safe_float(os.getenv("FLASH_LOAN_AMOUNT_ETH"), 1.0)
+    FLASH_LOAN_MIN_USD:    float = _safe_float(os.getenv("FLASH_LOAN_MIN_USD"),    50000.0)   # $50,000 minimum
+    FLASH_LOAN_MAX_USD:    float = _safe_float(os.getenv("FLASH_LOAN_MAX_USD"),    500000000.0)  # $500M maximum
 
     # ── Strategy ──────────────────────────────────────────────────────────────
     STRATEGY_WINDOW:    int   = int(os.getenv("STRATEGY_WINDOW",    "12"))
-    STRATEGY_THRESHOLD: float = float(os.getenv("STRATEGY_THRESHOLD", "0.015"))
+    STRATEGY_THRESHOLD: float = _safe_float(os.getenv("STRATEGY_THRESHOLD"), 0.015)
 
     # ── Rust sidecar ports ────────────────────────────────────────────────────
     DEX_ORACLE_PORT: int = int(os.getenv("DEX_ORACLE_PORT", "9001"))

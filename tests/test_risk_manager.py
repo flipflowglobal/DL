@@ -82,7 +82,7 @@ class TestRiskManager:
         """Kelly position should be capped by max_position_usd."""
         from engine.risk_manager import RiskManager
         rm = RiskManager(max_daily_trades=10, max_position_usd=3000.0)
-        pos = rm.kelly_position_size(0.5, 10000.0)
+        pos = rm.kelly_position_size(0.5, 10000.0, max_fraction=0.5)
         assert pos == 3000.0  # capped
 
     def test_kelly_position_clamps_negative(self) -> None:

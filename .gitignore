@@ -69,3 +69,5 @@ htmlcov/
 data/
 *.db.bak.*
 reports/
+cluster-server/
+

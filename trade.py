@@ -39,13 +39,13 @@ load_dotenv()
 
 logger = logging.getLogger("aureon.trade")
 
-# ── runtime config ────────────────────────────────────────────────────────────
+from config import cfg
 
 TRADE_INTERVAL  = int(os.getenv("SCAN_INTERVAL", "30"))   # seconds between cycles
-MIN_PROFIT_USD  = float(os.getenv("MIN_PROFIT_USD", "2.0"))
-GAS_BUDGET_USD  = float(os.getenv("GAS_BUDGET_USD", "5.0"))
-TRADE_SIZE_ETH  = float(os.getenv("TRADE_SIZE_ETH", "0.05"))  # ETH per trade
-FLASH_LOAN_AMOUNT_ETH  = float(os.getenv("FLASH_LOAN_AMOUNT_ETH", "1.0"))  # borrow size
+MIN_PROFIT_USD  = cfg.MIN_PROFIT_USD
+GAS_BUDGET_USD  = cfg.GAS_BUDGET_USD
+TRADE_SIZE_ETH  = cfg.TRADE_SIZE_ETH
+FLASH_LOAN_AMOUNT_ETH  = cfg.FLASH_LOAN_AMOUNT_ETH
 DRY_RUN         = os.getenv("DRY_RUN", "true").lower() in ("1", "true", "yes")
 
 # ── imports ───────────────────────────────────────────────────────────────────

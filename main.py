@@ -258,12 +258,6 @@ if _WATCHDOG_AVAILABLE and _watchdog_router is not None:
     app.include_router(_watchdog_router)
     logger.info("Watchdog dashboard mounted at /watchdog")
 
-# ── Serve compiled React frontend ─────────────────────────────────────────────
-import os as _os
-_FRONTEND_DIST = _os.path.join(_os.path.dirname(__file__), "frontend", "dist")
-if _os.path.isdir(_FRONTEND_DIST):
-    app.mount("/", StaticFiles(directory=_FRONTEND_DIST, html=True), name="frontend")
-    logger.info("Frontend SPA mounted from %s", _FRONTEND_DIST)
 
 
 # ── Watchdog helpers ──────────────────────────────────────────────────────────
@@ -819,3 +813,12 @@ async def dlsystem_status() -> dict:
         "running":   _dlsystem_task is not None and not _dlsystem_task.done(),
         **_dlsystem_state,
     }
+
+
+# ── Serve compiled React frontend (mounted at the end to prevent shadowing API routes) ──
+import os as _os
+_FRONTEND_DIST = _os.path.join(_os.path.dirname(__file__), "frontend", "dist")
+if _os.path.isdir(_FRONTEND_DIST):
+    app.mount("/", StaticFiles(directory=_FRONTEND_DIST, html=True), name="frontend")
+    logger.info("Frontend SPA mounted from %s", _FRONTEND_DIST)
+

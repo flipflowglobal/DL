@@ -42,14 +42,14 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# ── Runtime config (from .env with safe defaults) ────────────────────────────
+from config import cfg
 
 SCAN_INTERVAL       = int(os.getenv("SCAN_INTERVAL", "30"))
-MIN_PROFIT_USD      = float(os.getenv("MIN_PROFIT_USD", "2.0"))
-GAS_BUDGET_USD      = float(os.getenv("GAS_BUDGET_USD", "5.0"))
-FLASH_LOAN_AMOUNT   = float(os.getenv("FLASH_LOAN_AMOUNT_ETH", "1.0"))
+MIN_PROFIT_USD      = cfg.MIN_PROFIT_USD
+GAS_BUDGET_USD      = cfg.GAS_BUDGET_USD
+FLASH_LOAN_AMOUNT   = cfg.FLASH_LOAN_AMOUNT_ETH
 DRY_RUN             = os.getenv("DRY_RUN", "true").lower() in ("1", "true", "yes")
-CHAIN_ID            = int(os.getenv("CHAIN_ID", "1"))
+CHAIN_ID            = cfg.CHAIN_ID
 
 # ── Imports (all existing modules) ───────────────────────────────────────────
 

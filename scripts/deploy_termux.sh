@@ -139,9 +139,9 @@ fi
 
 if [[ ! -f "$DB_PATH" ]]; then
     if [[ -f database/revenue_schema.sql ]]; then
-        sqlite3 "$DB_PATH" < database/revenue_schema.sql \
+        "$PYTHON" -c "import sqlite3; conn = sqlite3.connect('$DB_PATH'); schema = open('database/revenue_schema.sql').read(); conn.executescript(schema); conn.close()" \
             && info "Database created: $DB_PATH" \
-            || die "sqlite3 failed — run: pkg install sqlite"
+            || die "Failed to initialize database schema via Python sqlite3 module"
     else
         warn "database/revenue_schema.sql not found — creating minimal schema via Python"
         "$PYTHON" -c "
@@ -391,10 +391,10 @@ for proj_path in "${PROJECT_DIRS[@]}"; do
     fi
     
     # Apply schema (silently, errors are expected for existing tables)
-    if [ -f "revenue_schema.sql" ]; then
-        sqlite3 "$db_path" < revenue_schema.sql 2>/dev/null || true
+    if [ -f "database/revenue_schema.sql" ]; then
+        "$PYTHON" -c "import sqlite3; conn = sqlite3.connect('$db_path'); schema = open('database/revenue_schema.sql').read(); conn.executescript(schema); conn.close()" 2>/dev/null || true
     else
-        echo -e "${YELLOW}⚠${NC} revenue_schema.sql not found in current directory"
+        echo -e "${YELLOW}⚠${NC} database/revenue_schema.sql not found in current directory"
     fi
 done
 
@@ -564,7 +564,7 @@ for proj_path in "${PROJECT_DIRS[@]}"; do
     fi
     
     # Check tables exist
-    tables=$(sqlite3 "$db_path" ".tables" 2>/dev/null | grep -o "flash_trades\|withdrawals\|revenue_summary" | wc -l)
+    tables=$("$PYTHON" -c "import sqlite3; conn = sqlite3.connect('$db_path'); c = conn.cursor(); c.execute(\"SELECT name FROM sqlite_master WHERE type='table'\"); print('\n'.join([r[0] for r in c.fetchall()]))" 2>/dev/null | grep -o "flash_trades\|withdrawals\|revenue_summary" | wc -l)
     
     if [ "$tables" -eq 3 ]; then
         echo -e "${GREEN}✓${NC} $proj_name: Schema initialized (3/3 tables)"

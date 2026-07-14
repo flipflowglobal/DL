@@ -185,7 +185,7 @@ class Database:
                 async with conn.execute(
                     """
                     SELECT * FROM tasks WHERE agent_id = ?
-                    ORDER BY created_at DESC LIMIT ?
+                    ORDER BY created_at DESC, rowid DESC LIMIT ?
                     """,
                     (agent_id, limit),
                 ) as cur:

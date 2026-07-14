@@ -14,6 +14,34 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# Post-process .env to detect multiple RPC_URL entries and register them as fallbacks
+try:
+    _env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".env")
+    if os.path.exists(_env_path):
+        with open(_env_path, "r", encoding="utf-8") as f:
+            _rpc_urls = []
+            for line in f:
+                line = line.strip()
+                # Skip comments or empty lines
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("RPC_URL="):
+                    val = line.split("=", 1)[1].strip()
+                    if val.startswith(('"', "'")) and val.endswith(val[0]):
+                        val = val[1:-1]
+                    if val and val not in _rpc_urls:
+                        _rpc_urls.append(val)
+            if _rpc_urls:
+                os.environ["RPC_URL"] = _rpc_urls[0]
+                if len(_rpc_urls) > 1:
+                    existing_fallbacks = [u.strip() for u in os.getenv("RPC_FALLBACK_URLS", "").split(",") if u.strip()]
+                    for u in _rpc_urls[1:]:
+                        if u not in existing_fallbacks:
+                            existing_fallbacks.append(u)
+                    os.environ["RPC_FALLBACK_URLS"] = ",".join(existing_fallbacks)
+except Exception:
+    pass
+
 
 class Config:
     """Centralised config for DL_SYSTEM agents and integrations."""

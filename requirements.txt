@@ -14,7 +14,7 @@ tenacity>=8.2.0         # RPC retry with exponential backoff (engine/mainnet/rpc
 
 # ── Async / persistence ───────────────────────────────────────────────────────
 aiosqlite>=0.19.0
-uvloop>=0.19.0          # 2–4× faster asyncio event loop (Linux/macOS only)
+uvloop>=0.19.0; sys_platform != "win32" and sys_platform != "android"  # 2–4× faster asyncio event loop (Linux/macOS only)
 
 # ── API server ────────────────────────────────────────────────────────────────
 fastapi>=0.104.0
