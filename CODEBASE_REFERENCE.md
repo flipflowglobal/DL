@@ -319,12 +319,12 @@ Loads all runtime settings from `.env` via `python-dotenv`. Provides the module-
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `RPC_URL` | `str\|None` | env | Ethereum JSON-RPC endpoint |
-| `PRIVATE_KEY` | `str\|None` | env | Wallet private key (hex) |
-| `WALLET_ADDRESS` | `str\|None` | env | Operator wallet address |
-| `PROFIT_WALLET` | `str\|None` | env | Address to receive profits |
+| `RPC_URL` | `Optional[str]` | env | Ethereum JSON-RPC endpoint |
+| `PRIVATE_KEY` | `Optional[str]` | env | Wallet private key (hex) |
+| `WALLET_ADDRESS` | `Optional[str]` | env | Operator wallet address |
+| `PROFIT_WALLET` | `Optional[str]` | env | Address to receive profits |
 | `NETWORK` | `str` | `"sepolia"` | Active network name |
-| `ALCHEMY_API_KEY` | `str\|None` | env | Alchemy API key (alternative to RPC_URL) |
+| `ALCHEMY_API_KEY` | `Optional[str]` | env | Alchemy API key (alternative to RPC_URL) |
 | `CHAIN_ID` | `int` | `1` | EVM chain ID |
 | `TRADE_SIZE_ETH` | `float` | `0.05` | Default trade size in ETH |
 | `SCAN_INTERVAL` | `int` | `30` | Seconds between arb scans |
