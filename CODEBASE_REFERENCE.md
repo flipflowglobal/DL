@@ -141,7 +141,8 @@ D.L/
 ├── flashloan_terminal.py               # Interactive flash-loan terminal (TUI)
 ├── generate_wallet.py                  # Quick wallet generation utility
 ├── hinsdale/
-│   ├── Cargo.lock / Cargo.toml         # Rust package manifest
+│   ├── Cargo.lock                      # Rust package manifest
+│   ├── Cargo.toml                      # Rust package manifest
 │   ├── hinsdale.py                     # Python FFI wrapper for Rust library
 │   └── src/
 │       ├── cfg.rs                      # Control-flow graph builder
