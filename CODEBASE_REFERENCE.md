@@ -53,7 +53,8 @@ D.L/
 │   └── watchdog_agent.py               # AgentWatchdog: per-process liveness monitor
 ├── aureon-gateway/
 │   ├── aureon-gateway.exe              # Pre-built Windows binary
-│   ├── go.mod / go.sum                 # Go module dependencies
+│   ├── go.mod                         # Go module dependencies
+│   ├── go.sum                         # Go module dependencies
 │   └── main.go                         # HTTP gateway proxy (Go)
 ├── aureon.sh                           # Shell launcher (quick start)
 ├── aureon_daemon.sh                    # Daemonize aureon_server in background
