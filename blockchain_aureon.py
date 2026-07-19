@@ -166,7 +166,6 @@ _worker_tasks: list[asyncio.Task] = []
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _worker_tasks
     for _ in range(2):
         _worker_tasks.append(asyncio.create_task(orchestrator.worker()))
     yield

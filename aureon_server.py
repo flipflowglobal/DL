@@ -218,7 +218,6 @@ _worker_tasks: list[asyncio.Task] = []
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _worker_tasks
     for _ in range(Config.MAX_WORKERS):
         _worker_tasks.append(asyncio.create_task(orchestrator.worker()))
     _scheduler_task = asyncio.create_task(scheduler())

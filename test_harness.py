@@ -119,7 +119,7 @@ ENDPOINTS_GET = [
 ]
 
 ENDPOINTS_POST = [
-    ("POST", "/agents", json={
+    ("POST", "/agents", {
         "name": "TestSmoke",
         "strategy": "arb",
         "chain": "ethereum",
@@ -130,7 +130,7 @@ ENDPOINTS_POST = [
         "scan_interval": 60,
         "dry_run": True,
     }),
-    ("POST", "/agents", json={
+    ("POST", "/agents", {
         "name": "TestSmoke2",
         "strategy": "adaptive",
         "chain": "arbitrum",
@@ -292,7 +292,6 @@ async def stress_test(duration_s: int) -> dict:
     id_lock = asyncio.Lock()
 
     async def worker(wid: int, client: httpx.AsyncClient):
-        nonlocal created_ids
         while time.monotonic() - m.start_time < duration_s:
             # Random endpoint selection
             import random
