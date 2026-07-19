@@ -84,10 +84,32 @@ activate_venv() {
 activate_venv
 
 # ── Dependency check ──────────────────────────────────────────────────────────
-if [ -f "${SCRIPT_DIR}/requirements.txt" ]; then
-    log_info "Verifying dependencies…"
-    pip install -q -r "${SCRIPT_DIR}/requirements.txt" 2>/dev/null || \
-        log_warn "Some dependencies may be missing"
+# On Termux/Android, use requirements-termux.txt — the desktop requirements.txt
+# still installs uvicorn[standard] (pulls in uvloop/httptools transitively) and
+# uses an environment marker meant to skip uvloop on Android
+# (sys_platform != "android"), but Python's sys_platform on Termux reports
+# "linux", not "android", so that marker doesn't actually exclude it. Neither
+# uvloop nor httptools has a prebuilt ARM64/Android wheel, so pip falls back to
+# building from source, which can hang for a very long time on a phone.
+_IS_TERMUX=0
+[ -n "${TERMUX_VERSION:-}" ] && _IS_TERMUX=1
+[ -d "/data/data/com.termux" ] && _IS_TERMUX=1
+
+_REQS_FILE="${SCRIPT_DIR}/requirements.txt"
+if [ "$_IS_TERMUX" -eq 1 ] && [ -f "${SCRIPT_DIR}/requirements-termux.txt" ]; then
+    _REQS_FILE="${SCRIPT_DIR}/requirements-termux.txt"
+fi
+
+if [ -f "$_REQS_FILE" ]; then
+    log_info "Verifying dependencies (${_REQS_FILE})…"
+    # Bounded so a stalled/slow package build can never hang startup forever.
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 90 pip install -q -r "$_REQS_FILE" 2>/dev/null || \
+            log_warn "Some dependencies may be missing (or the check timed out after 90s — run 'bash termux-setup.sh' to install fully)"
+    else
+        pip install -q -r "$_REQS_FILE" 2>/dev/null || \
+            log_warn "Some dependencies may be missing"
+    fi
 fi
 
 # ── Integrity check mode ─────────────────────────────────────────────────────
