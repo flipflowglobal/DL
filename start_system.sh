@@ -104,10 +104,10 @@ if [ -f "$_REQS_FILE" ]; then
     log_info "Verifying dependencies (${_REQS_FILE})…"
     # Bounded so a stalled/slow package build can never hang startup forever.
     if command -v timeout >/dev/null 2>&1; then
-        timeout 90 pip install -q -r "$_REQS_FILE" 2>/dev/null || \
-            log_warn "Some dependencies may be missing (or the check timed out after 90s — run 'bash termux-setup.sh' to install fully)"
+        timeout 90 python -m pip install -q -r "$_REQS_FILE" 2>/dev/null || \
+            log_warn "Some dependencies may be missing (or the check timed out after 90s — on Termux run 'bash termux-setup.sh', otherwise run 'python -m pip install -r ${_REQS_FILE}' to install fully)"
     else
-        pip install -q -r "$_REQS_FILE" 2>/dev/null || \
+        python -m pip install -q -r "$_REQS_FILE" 2>/dev/null || \
             log_warn "Some dependencies may be missing"
     fi
 fi
