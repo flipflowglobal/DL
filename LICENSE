@@ -1,60 +1,18 @@
-Copyright (c) 2024 Darcel King. All Rights Reserved.
+Business Source License 1.1
 
-PROPRIETARY AND CONFIDENTIAL
+Licensor: FlipFlow Global
+Licensed Work: The software and associated documentation files in this repository.
 
-This software, source code, and all associated files and documentation (collectively, the "Work") are the exclusive intellectual property of Darcel King ("Author") and are protected under applicable copyright laws, international treaties, and intellectual property conventions.
+Additional Grant:
+You may use the Licensed Work for development, testing, research, and non-commercial evaluation purposes.
 
-================================================================================
-TERMS AND CONDITIONS
-================================================================================
+Use Restrictions:
+You may not use the Licensed Work in a production environment or for any commercial purpose without a separate commercial license from the Licensor.
 
-1. OWNERSHIP
-   The Author retains sole and exclusive ownership of all right, title, and interest in and to the Work, including all intellectual property rights therein. No ownership rights are transferred to any party under any circumstances.
+Change Date: 2028-07-24
 
-2. NO LICENSE GRANTED
-   No license, right, or permission — express, implied, or otherwise — is granted to any individual, entity, organization, or party to use, access, copy, reproduce, modify, adapt, translate, distribute, sublicense, sell, transfer, publicly display, publicly perform, or create derivative works of the Work, in whole or in part, without the prior explicit written consent of the Author.
+Change License: GNU General Public License v2.0 or later (GPL-2.0-or-later)
 
-3. PROHIBITION ON USE
-   You may NOT use this Work, or any portion thereof, for any purpose — including but not limited to personal, educational, commercial, or non-commercial purposes — without obtaining prior written permission from the Author.
-
-4. PROHIBITION ON COPYING AND REPRODUCTION
-   You may NOT copy, reproduce, duplicate, or replicate this Work, or any portion thereof, in any form or by any means — electronic, mechanical, digital, optical, or otherwise — without prior written permission from the Author.
-
-5. PROHIBITION ON DISTRIBUTION AND DOWNLOAD
-   You may NOT download, distribute, publish, transmit, broadcast, or otherwise make this Work available to any third party without prior written permission from the Author. Unauthorized downloading of this Work is strictly prohibited.
-
-6. PROHIBITION ON MODIFICATION
-   You may NOT modify, alter, adapt, translate, reverse engineer, decompile, disassemble, or create derivative works based upon this Work, in whole or in part, without prior written permission from the Author.
-
-7. PROHIBITION ON SALE OR COMMERCIAL EXPLOITATION
-   This Work is NOT FOR SALE. You may NOT sell, license, sublicense, rent, lease, or otherwise commercially exploit this Work or any portion thereof without prior written permission from the Author.
-
-8. RESERVATION OF RIGHTS
-   All rights not expressly granted herein are reserved exclusively by the Author. Any use of the Work not expressly permitted by this notice is strictly prohibited and will constitute an infringement of the Author's intellectual property rights.
-
-9. ENFORCEMENT
-   Unauthorized use, reproduction, distribution, modification, or sale of this Work constitutes copyright infringement and may subject the infringing party to civil and/or criminal penalties under applicable law, including but not limited to:
-   - Statutory damages up to $150,000 per willful infringement under 17 U.S.C. § 504;
-   - Injunctive relief;
-   - Recovery of attorney's fees and litigation costs;
-   - Criminal prosecution under 17 U.S.C. § 506.
-
-10. PERMISSION REQUESTS
-    To request permission to use, reproduce, distribute, or otherwise engage with this Work, contact the Author directly through the repository's official contact channels. All permission requests must be submitted in writing and are granted solely at the Author's discretion.
-
-11. NO WARRANTY
-    THIS WORK IS PROVIDED "AS IS" WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. THE AUTHOR MAKES NO REPRESENTATIONS OR WARRANTIES REGARDING THE ACCURACY, COMPLETENESS, OR FITNESS OF THE WORK FOR ANY PURPOSE.
-
-12. GOVERNING LAW
-    This notice and any disputes arising in connection with this Work shall be governed by and construed in accordance with the laws of the jurisdiction in which the Author resides, without regard to conflict of law principles.
-
-================================================================================
-
-Copyright (c) Darcel King, from the date of repository creation. All Rights Reserved.
-
-NO PART OF THIS WORK MAY BE USED, COPIED, REPRODUCED, MODIFIED, DISTRIBUTED,
-DOWNLOADED, SOLD, OR TRANSMITTED IN ANY FORM OR BY ANY MEANS WITHOUT THE
-PRIOR EXPLICIT WRITTEN PERMISSION OF THE AUTHOR.
-
-Signed,
-Darcel King
+Notice:
+The Business Source License 1.1 (this document) runs until the Change Date.
+After the Change Date, the Licensed Work will be licensed under the Change License.
