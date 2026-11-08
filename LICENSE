@@ -1,21 +1,30 @@
-MIT License
-
 Copyright (c) 2026 Darcel King
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+AUREON / DL Source-Available License
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+This license applies to the AUREON / DL software and documentation in this repository, except where a file or third-party component includes its own license or notice. Third-party components remain subject to their respective licenses.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+1. Copyright and attribution
+The software and its original design and architecture are copyrighted by Darcel King. All rights not expressly granted below are reserved. You may not falsely represent yourself as the original designer or architect of this system, remove copyright notices, or imply endorsement by the copyright holder.
+
+2. Limited permission to use
+You may download, inspect, and make copies reasonably necessary to install, run, test, and privately modify the software for your own use. You may use it for personal purposes, including to pursue personal revenue and to interact with public blockchain networks, including mainnet, at your own risk.
+
+3. Restrictions
+Without prior written permission from the copyright holder, you may not:
+- redistribute, publish, sublicense, or provide copies of the software or modified versions to others;
+- sell, license, or otherwise commercially distribute the software, modified versions, or access to them; or
+- claim or imply that you are the original designer or architect of the system.
+
+These restrictions do not prohibit earning revenue through your own use of the software; they prohibit selling or distributing the software itself or derivative versions.
+
+4. No warranty; financial and operational risk
+THE SOFTWARE IS PROVIDED "AS IS" AND WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT. To the fullest extent permitted by law, the copyright holder is not liable for any claim, loss, or damage arising from use of the software.
+
+Blockchain and trading operations are risky. Bugs, compromised credentials, failed transactions, smart-contract vulnerabilities, market movements, network conditions, and other events may cause partial or total loss of funds. You are solely responsible for evaluating, securing, testing, and using the software, including any mainnet activity. No profit, performance, security, or availability is guaranteed. This software is not financial, investment, or legal advice.
+
+5. Donations
+Donations and other voluntary support for further development are appreciated and are not required to use the software under this license.
+
+6. Other terms
+This license does not transfer ownership or grant rights to trademarks, third-party materials, or any rights not expressly stated above. If a provision is unenforceable, the remaining provisions continue to apply to the extent permitted by law.
