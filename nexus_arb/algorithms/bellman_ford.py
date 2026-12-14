@@ -138,81 +138,69 @@ class BellmanFordArb:
         if not self._nodes:
             return ArbitrageResult(False, [], 1.0, [])
 
-        nodes = list(self._nodes)
-        src   = source if source in self._nodes else nodes[0]
-
-        # Add a virtual source with zero-weight edges to every node so that
-        # all negative cycles are reachable regardless of connectivity.
-        INF = float("inf")
-        dist: Dict[str, float] = {n: INF for n in nodes}
-        pred: Dict[str, Optional[str]] = {n: None for n in nodes}
-        pred_edge: Dict[str, Optional[Tuple]] = {n: None for n in nodes}
-
-        dist[src] = 0.0
-
-        # Virtual zero-weight edges from src to every node
-        virtual_edges = [(src, n, 0.0, 1.0, "_virtual") for n in nodes if n != src]
-        all_edges = self._edges + virtual_edges
-
-        # V-1 relaxation passes
+        nodes = sorted(self._nodes)
         V = len(nodes)
-        for _ in range(V - 1):
-            updated = False
-            for (u, v, w, rate, dex) in all_edges:
-                if dist[u] < INF and dist[u] + w < dist[v] - 1e-12:
+
+        # Implicit virtual super-source: every node starts at distance 0, which
+        # is equivalent to a zero-weight edge from a virtual node to every
+        # token.  This makes every negative cycle detectable regardless of
+        # which component `source` lives in.
+        dist: Dict[str, float] = {n: 0.0 for n in nodes}
+        pred: Dict[str, Optional[str]] = {n: None for n in nodes}
+        pred_edge: Dict[str, Optional[Tuple[str, str, float, str]]] = {n: None for n in nodes}
+
+        # Standard Bellman-Ford: V passes over all edges (V-1 would suffice for
+        # shortest paths over the V real nodes + virtual source; the V-th pass
+        # is the detection pass).  Remember the last vertex relaxed in the
+        # final pass — it is guaranteed to be reachable from a negative cycle.
+        last_relaxed: Optional[str] = None
+        for _ in range(V):
+            last_relaxed = None
+            for (u, v, w, rate, dex) in self._edges:
+                if dist[u] + w < dist[v] - 1e-12:
                     dist[v] = dist[u] + w
                     pred[v] = u
                     pred_edge[v] = (u, v, rate, dex)
-                    updated = True
-            if not updated:
-                break   # early termination
+                    last_relaxed = v
+            if last_relaxed is None:
+                return ArbitrageResult(False, [], 1.0, [])   # converged: no cycle
 
-        # V-th pass: if any edge can still be relaxed, it is on a negative cycle
-        cycle_node: Optional[str] = None
-        for (u, v, w, rate, dex) in self._edges:   # exclude virtual
-            if dist[u] < INF and dist[u] + w < dist[v] - 1e-12:
-                cycle_node = v
+        # Walk V predecessor steps to guarantee we are inside the cycle.
+        node = last_relaxed
+        for _ in range(V):
+            p = pred[node]
+            if p is None:          # cannot happen in exact arithmetic
+                return ArbitrageResult(False, [], 1.0, [])
+            node = p
+        cycle_start = node
+
+        # Extract the cycle by following predecessors until we return.
+        rev_nodes: List[str] = [cycle_start]
+        rev_edges: List[Tuple[str, str, float]] = []
+        node = cycle_start
+        for _ in range(V + 1):
+            e = pred_edge[node]
+            if e is None:
+                return ArbitrageResult(False, [], 1.0, [])
+            rev_edges.append((e[0], e[1], e[2]))
+            node = e[0]
+            rev_nodes.append(node)
+            if node == cycle_start:
                 break
-
-        if cycle_node is None:
+        else:
             return ArbitrageResult(False, [], 1.0, [])
 
-        # Trace back to find the cycle (walk V steps to ensure we're inside).
-        # Guard against None predecessors — can occur on nodes only reachable via
-        # virtual zero-weight edges that never got a real predecessor recorded.
-        visited = {cycle_node}
-        node = cycle_node
-        for _ in range(V):
-            nxt = pred.get(node)
-            if nxt is None:
-                # Cannot trace further; report no exploitable cycle
-                return ArbitrageResult(False, [], 1.0, [])
-            node = nxt
-            if node in visited:
-                cycle_start = node
-                break
-            visited.add(node)
-        else:
-            cycle_start = node
+        cycle_path = list(reversed(rev_nodes))        # trading direction
+        cycle_edge_list = list(reversed(rev_edges))
 
-        # Extract cycle path from cycle_start back to itself
-        cycle_path: List[str] = []
-        cycle_edge_list: List[Tuple[str, str, float]] = []
-        node = cycle_start
-        while True:
-            cycle_path.append(node)
-            e = pred_edge[node]
-            if e is not None:
-                cycle_edge_list.append((e[0], e[1], e[2]))
-            node = pred[node]
-            if node == cycle_start or node is None:
-                break
-        cycle_path.append(cycle_start)   # close the cycle
+        # Rotate so the cycle starts at `source` when it passes through it.
+        if source is not None and source in cycle_path[:-1]:
+            k = cycle_path.index(source)
+            body = cycle_path[:-1]
+            body = body[k:] + body[:k]
+            cycle_path = body + [body[0]]
+            cycle_edge_list = cycle_edge_list[k:] + cycle_edge_list[:k]
 
-        cycle_path.reverse()
-        cycle_edge_list.reverse()
-
-        # Compute true profit ratio (product of rates along cycle)
         profit_ratio = 1.0
         for (_, _, r) in cycle_edge_list:
             profit_ratio *= r

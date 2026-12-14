@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from typing import Optional
 
 from web3 import Web3
@@ -24,9 +25,9 @@ from engine.mainnet.rpc_retry import rpc_retry
 
 logger = logging.getLogger("aureon.sushiswap")
 
-SUSHI_ROUTER = "0xd9e1cE17f2641f24aE83637ab66a2cca9C378B9F"
-WETH_ADDRESS = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
-USDC_ADDRESS = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+SUSHI_ROUTER = os.getenv("SUSHI_ROUTER_ADDRESS", "0xd9e1cE17f2641f24aE83637ab66a2cca9C378B9F")
+WETH_ADDRESS = os.getenv("WETH_ADDRESS", "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2")
+USDC_ADDRESS = os.getenv("USDC_ADDRESS", "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48")
 
 _ONE_ETH_WEI = 10 ** 18
 
@@ -99,6 +100,22 @@ class SushiSwap:
         except Exception as exc:
             logger.warning("getAmountsOut failed: %s", exc)
             return None
+
+    def quote_weth_to_usdc(self, amount_wei: int = _ONE_ETH_WEI) -> Optional[int]:
+        """Raw USDC (6 dp) out for selling ``amount_wei`` WETH (0.3 % fee included)."""
+        amounts = self.get_amounts_out(int(amount_wei), [self._weth, self._usdc])
+        if not amounts or amounts[-1] <= 0:
+            return None
+        return int(amounts[-1])
+
+    def quote_usdc_to_weth(self, usdc_raw: int) -> Optional[int]:
+        """WETH wei out for selling ``usdc_raw`` USDC units (0.3 % fee included)."""
+        if int(usdc_raw) <= 0:
+            return None
+        amounts = self.get_amounts_out(int(usdc_raw), [self._usdc, self._weth])
+        if not amounts or amounts[-1] <= 0:
+            return None
+        return int(amounts[-1])
 
     # ── async versions ────────────────────────────────────────────────────────
 

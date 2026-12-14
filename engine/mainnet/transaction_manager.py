@@ -70,6 +70,23 @@ class ConfirmationTimeout(Exception):
     """Raised when a sent transaction is not mined within the timeout window."""
 
 
+class GasLimitExceeded(ValueError):
+    """Raised when a tx needs more gas than the configured max_gas_limit."""
+
+
+def _hash_hex(tx_hash) -> str:
+    """Normalise a tx hash (HexBytes/bytes/str) to a 0x-prefixed hex string.
+
+    hexbytes >= 1.0 returns ``.hex()`` WITHOUT the 0x prefix, so relying on
+    ``.hex()`` yields inconsistent hashes across library versions.
+    """
+    if isinstance(tx_hash, (bytes, bytearray)):
+        h = bytes(tx_hash).hex()
+    else:
+        h = str(tx_hash)
+    return h if h.startswith("0x") else "0x" + h
+
+
 # ── Data classes ──────────────────────────────────────────────────────────────
 
 
@@ -205,33 +222,45 @@ class TransactionManager:
         Returns
         -------
         Unsigned transaction dict ready for sign_and_send().
+
+        Raises
+        ------
+        GasLimitExceeded    if the (estimated or given) gas exceeds max_gas_limit
+                            — truncating it would guarantee an out-of-gas revert.
+        GasEstimationError  if eth_estimateGas fails (tx would revert).
+        FeeEstimationError  if the base fee cannot be read.
+
+        Fees and gas are resolved BEFORE a nonce is consumed, so a failure
+        here never leaves a gap in the local nonce sequence.
         """
+        to_cs = Web3.to_checksum_address(to)
         _, priority_fee, max_fee = self._client.get_eip1559_fees()
 
-        tx: dict = {
+        if gas_limit is not None:
+            gas = int(gas_limit)
+        else:
+            gas = int(self._client.estimate_gas({
+                "from":  self._address,
+                "to":    to_cs,
+                "value": value_wei,
+                "data":  data,
+            }))
+        if gas > self._max_gas:
+            raise GasLimitExceeded(
+                f"transaction needs {gas:,} gas > max_gas_limit {self._max_gas:,}"
+            )
+
+        return {
             "type":                  "0x2",    # EIP-1559
             "chainId":               self._chain_id,
-            "to":                    Web3.to_checksum_address(to),
+            "to":                    to_cs,
             "value":                 value_wei,
             "data":                  data,
             "maxPriorityFeePerGas":  priority_fee,
             "maxFeePerGas":          max_fee,
+            "gas":                   gas,
             "nonce":                 nonce if nonce is not None else self._next_nonce(),
         }
-
-        # Gas estimation
-        if gas_limit is not None:
-            tx["gas"] = min(gas_limit, self._max_gas)
-        else:
-            estimated = self._client.estimate_gas({
-                "from":  self._address,
-                "to":    tx["to"],
-                "value": value_wei,
-                "data":  data,
-            })
-            tx["gas"] = min(estimated, self._max_gas)
-
-        return tx
 
     def estimate_gas(self, tx: dict) -> int:
         """
@@ -273,7 +302,7 @@ class TransactionManager:
         except Exception:
             self.reset_nonce()
             raise
-        return tx_hash.hex() if isinstance(tx_hash, bytes) else tx_hash
+        return _hash_hex(tx_hash)
 
     # ── confirmation polling ───────────────────────────────────────────────────
 
@@ -371,19 +400,24 @@ class TransactionManager:
               f"nonce={tx.get('nonce')}  "
               f"maxFee={Web3.from_wei(tx.get('maxFeePerGas', 0), 'gwei'):.2f} gwei")
 
-        # Poll for receipt; bump gas if stuck past bump_timeout
+        # Every hash broadcast for this nonce.  After a fee bump EITHER the
+        # original or the replacement can be mined, so all of them are polled
+        # — polling only the newest would report a timeout for a tx that was
+        # in fact mined under its original hash.
+        candidates = [tx_hash]
+
         deadline    = time.monotonic() + effective_timeout
         bump_at     = time.monotonic() + self._bump_secs
         poll_interval = 2.0
         bumped = False
 
         while time.monotonic() < deadline:
-            try:
-                receipt = self._w3.eth.get_transaction_receipt(
-                    tx_hash if tx_hash.startswith("0x") else "0x" + tx_hash
-                )
-                if receipt is not None:
-                    r = self._parse_receipt(tx_hash, receipt)
+            for h in list(candidates):
+                try:
+                    receipt = self._w3.eth.get_transaction_receipt(h)
+                    if receipt is None:
+                        continue
+                    r = self._parse_receipt(h, receipt)
                     required_confs = max(1, self._confs)
                     current_block = self._w3.eth.block_number
                     confirmations = max(0, current_block - r.block_number + 1)
@@ -392,23 +426,26 @@ class TransactionManager:
                               f"gas_used={r.gas_used:,}  "
                               f"price={r.effective_gas_price_gwei:.2f} gwei")
                         return r
-            except TransactionReverted:
-                raise
-            except Exception as exc:
-                logger.debug("Confirmation poll for %s: %s", tx_hash[:18], exc)
+                    # Mined but not yet deep enough: stop bumping.
+                    bumped = True
+                except TransactionReverted:
+                    raise
+                except Exception as exc:
+                    logger.debug("Confirmation poll for %s: %s", h[:18], exc)
 
             # Bump gas if stuck
             if not bumped and time.monotonic() >= bump_at:
+                bumped = True
                 new_tx_hash = self._bump_tx(tx)
                 if new_tx_hash:
                     print(f"[TxManager] Bumped tx → {new_tx_hash[:18]}…")
-                    tx_hash = new_tx_hash
-                    bumped = True
+                    candidates.append(new_tx_hash)
 
             time.sleep(poll_interval)
 
         raise ConfirmationTimeout(
-            f"Transaction {tx_hash[:18]}… not confirmed within {effective_timeout}s."
+            f"Transaction(s) {', '.join(h[:18] + '…' for h in candidates)} "
+            f"not confirmed within {effective_timeout}s."
         )
 
     # ── gas bump (EIP-1559 replacement) ──────────────────────────────────────

@@ -86,6 +86,26 @@ CHAINS: List[ChainConfig] = [
 ]
 
 
+def redact_rpc_url(url: str) -> str:
+    """
+    Strip path / query / credentials from an RPC URL before it is logged or
+    stored — hosted RPC URLs embed the API key in the path
+    (e.g. https://eth-mainnet.g.alchemy.com/v2/<KEY>).
+    """
+    try:
+        from urllib.parse import urlsplit
+        parts = urlsplit(url)
+        if not parts.scheme or not parts.hostname:
+            return "<invalid-url>"
+        host = parts.hostname + (f":{parts.port}" if parts.port else "")
+        redacted = f"{parts.scheme}://{host}"
+        if parts.path not in ("", "/") or parts.query:
+            redacted += "/…"
+        return redacted
+    except Exception:
+        return "<invalid-url>"
+
+
 @dataclass
 class HealthResult:
     chain:        str
@@ -139,11 +159,16 @@ class ChainMonitor:
 
     async def _check_chain(self, chain: ChainConfig, client: httpx.AsyncClient) -> HealthResult:
         """Ping `eth_blockNumber` and measure latency."""
-        rpc_url = os.getenv(chain.rpc_env, chain.rpc_url)
+        real_url = os.getenv(chain.rpc_env) or chain.rpc_url
+        rpc_url = redact_rpc_url(real_url)   # what gets logged / stored
+
+        def _scrub(exc: BaseException) -> str:
+            return str(exc).replace(real_url, rpc_url)
+
         t0 = time.monotonic()
         try:
             resp = await client.post(
-                rpc_url,
+                real_url,
                 json={"jsonrpc": "2.0", "method": "eth_blockNumber", "params": [], "id": 1},
                 timeout=chain.timeout_s,
             )
@@ -154,11 +179,18 @@ class ChainMonitor:
             if "error" in payload:
                 return HealthResult(
                     chain=chain.name, rpc_url=rpc_url,
-                    block_number=None, latency_ms=latency_ms,
+                    block_number=None, latency_ms=round(latency_ms, 2),
                     status="error", error=str(payload["error"]),
                 )
+            result = payload.get("result")
+            if not isinstance(result, str) or not result.startswith("0x"):
+                return HealthResult(
+                    chain=chain.name, rpc_url=rpc_url,
+                    block_number=None, latency_ms=round(latency_ms, 2),
+                    status="error", error=f"malformed eth_blockNumber result: {result!r}",
+                )
 
-            block = int(payload["result"], 16)
+            block = int(result, 16)
             status = "slow" if latency_ms > chain.warn_ms else "ok"
             return HealthResult(
                 chain=chain.name, rpc_url=rpc_url,
@@ -168,30 +200,30 @@ class ChainMonitor:
 
         except httpx.TimeoutException as exc:
             latency_ms = (time.monotonic() - t0) * 1000
-            log.warning("[%s] Timeout after %.0fms: %s", chain.name, latency_ms, exc)
+            log.warning("[%s] Timeout after %.0fms: %s", chain.name, latency_ms, _scrub(exc))
             return HealthResult(
                 chain=chain.name, rpc_url=rpc_url,
                 block_number=None, latency_ms=round(latency_ms, 2),
-                status="timeout", error=f"Timeout: {exc}",
+                status="timeout", error=f"Timeout: {_scrub(exc)}",
             )
         except (httpx.HTTPStatusError, httpx.RequestError) as exc:
             # Expected transient network / endpoint errors (rate limits, 5xx,
             # DNS blips). Log a single line, not a full traceback — this runs
             # every cycle and would otherwise flood the logs.
             latency_ms = (time.monotonic() - t0) * 1000
-            log.warning("[%s] RPC unreachable: %s", chain.name, exc)
+            log.warning("[%s] RPC unreachable: %s", chain.name, _scrub(exc))
             return HealthResult(
                 chain=chain.name, rpc_url=rpc_url,
                 block_number=None, latency_ms=round(latency_ms, 2),
-                status="error", error=str(exc),
+                status="error", error=_scrub(exc),
             )
         except Exception as exc:
             latency_ms = (time.monotonic() - t0) * 1000
-            log.error("[%s] Check failed: %s", chain.name, exc, exc_info=True)
+            log.error("[%s] Check failed: %s", chain.name, _scrub(exc))
             return HealthResult(
                 chain=chain.name, rpc_url=rpc_url,
                 block_number=None, latency_ms=round(latency_ms, 2),
-                status="error", error=str(exc),
+                status="error", error=_scrub(exc),
             )
 
     async def check_all(self) -> List[HealthResult]:
@@ -208,7 +240,8 @@ class ChainMonitor:
                 continue
             out.append(res)
             try:
-                record(self.base_dir, {
+                # sqlite I/O is blocking — keep it off the event loop
+                await asyncio.to_thread(record, self.base_dir, {
                     "chain":         res.chain,
                     "rpc_url":       res.rpc_url,
                     "block_number":  res.block_number,
@@ -223,8 +256,8 @@ class ChainMonitor:
             log.info(
                 "%s %-10s  block=%-10s  latency=%-8s  %s",
                 icon, res.chain,
-                res.block_number or "–",
-                f"{res.latency_ms:.0f}ms" if res.latency_ms else "–",
+                res.block_number if res.block_number is not None else "–",
+                f"{res.latency_ms:.0f}ms" if res.latency_ms is not None else "–",
                 res.error or "",
             )
         return out

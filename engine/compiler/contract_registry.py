@@ -23,6 +23,13 @@ from pathlib import Path
 from typing import Any
 
 # ── Well-known contract addresses per network ─────────────────────────────────
+#
+# "uni_v3_router" is the ORIGINAL Uniswap V3 SwapRouter (deadline inside the
+# ExactInputSingleParams struct), which is the interface both
+# FlashLoanArbitrage.sol and NexusFlashReceiver.sol compile against.  It is
+# only listed where that router is actually deployed: Sepolia and Base only
+# have SwapRouter02 (no deadline field — a different function selector), so
+# routing a UNI_V3 step there would always revert.
 
 NETWORK_ADDRESSES: dict[int, dict[str, str]] = {
     # Ethereum Mainnet
@@ -37,7 +44,6 @@ NETWORK_ADDRESSES: dict[int, dict[str, str]] = {
     # Sepolia Testnet
     11155111: {
         "aave_pool":    "0x6Ae43d3271ff6888e7Fc43Fd7321a503ff738951",
-        "uni_v3_router":"0xE592427A0AEce92De3Edee1F18E0157C05861564",
         "sushi_router": "0x1b02dA8Cb0d097eB8D57A175b88c7D8b47997506",
         "weth":         "0xC558DBdd856501FCd9aaF1E62eae57A9F0629a3c",
         "usdc":         "0x94a9D9AC8a22534E3FaCa9F4e7F2E2cf85d5E4C8",
@@ -55,8 +61,8 @@ NETWORK_ADDRESSES: dict[int, dict[str, str]] = {
     },
     # Base
     8453: {
-        "aave_pool":    "0xA238Dd8c259C2f1BED7b3c04Ef7C3Ac6Fbb5DC43",
-        "uni_v3_router":"0x2626664c2603336E57B271c5C0b26F421741e481",
+        # Aave V3 Pool on Base (proxy)
+        "aave_pool":    "0xA238Dd80C259a72e81d7e4664a9801593F98d1c5",
         "weth":         "0x4200000000000000000000000000000000000006",
         "usdc":         "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
         "balancer":     "0xBA12222222228d8Ba445958a75a0704d566BF2C8",
@@ -225,6 +231,15 @@ _FLASH_LOAN_ARBITRAGE_ABI: list[dict[str, Any]] = [
         "name": "ProfitWithdrawn",
         "type": "event",
     },
+    {
+        "anonymous": False,
+        "inputs": [
+            {"indexed": False, "internalType": "uint256", "name": "oldValue", "type": "uint256"},
+            {"indexed": False, "internalType": "uint256", "name": "newValue", "type": "uint256"},
+        ],
+        "name": "MinProfitUpdated",
+        "type": "event",
+    },
 ]
 
 _NEXUS_FLASH_RECEIVER_ABI: list[dict[str, Any]] = [
@@ -287,6 +302,29 @@ _NEXUS_FLASH_RECEIVER_ABI: list[dict[str, Any]] = [
         "type": "function",
     },
     {
+        "inputs": [],
+        "name": "paused",
+        "outputs": [{"internalType": "bool", "name": "", "type": "bool"}],
+        "stateMutability": "view",
+        "type": "function",
+    },
+    {
+        "inputs": [{"internalType": "bool", "name": "_paused", "type": "bool"}],
+        "name": "setPaused",
+        "outputs": [],
+        "stateMutability": "nonpayable",
+        "type": "function",
+    },
+    {
+        "anonymous": False,
+        "inputs": [
+            {"indexed": True,  "internalType": "address", "name": "by",     "type": "address"},
+            {"indexed": False, "internalType": "bool",    "name": "paused", "type": "bool"},
+        ],
+        "name": "EmergencyPause",
+        "type": "event",
+    },
+    {
         "anonymous": False,
         "inputs": [
             {"indexed": True,  "internalType": "address", "name": "asset",    "type": "address"},
@@ -310,6 +348,25 @@ _NEXUS_FLASH_RECEIVER_ABI: list[dict[str, Any]] = [
 ]
 
 
+# FlashLoanArbitrage.sol hard-codes Ethereum-mainnet WETH / USDC / Uniswap /
+# SushiSwap addresses as constants, so it only works on chain 1 (or a mainnet
+# fork, which reports chain id 1).
+_FLASH_LOAN_ARBITRAGE_CHAINS = frozenset({1})
+
+
+def _flash_loan_arbitrage_args(chain_id: int) -> list:
+    if chain_id not in _FLASH_LOAN_ARBITRAGE_CHAINS:
+        raise ValueError(
+            f"FlashLoanArbitrage hard-codes Ethereum-mainnet token/router addresses "
+            f"and cannot work on chain {chain_id}; deploy NexusFlashReceiver instead."
+        )
+    return [
+        _network_addrs_or_raise(chain_id)["aave_pool"],
+        # Default minProfitWei = 0.001 ETH
+        1_000_000_000_000_000,
+    ]
+
+
 def _network_addrs_or_raise(chain_id: int) -> dict[str, str]:
     """Return known addresses for a supported chain_id, else raise ValueError."""
     if chain_id not in NETWORK_ADDRESSES:
@@ -329,11 +386,7 @@ REGISTRY: dict[str, ContractSpec] = {
         solc_version  = "0.8.20",
         optimize_runs = 1_000_000,
         abi           = _FLASH_LOAN_ARBITRAGE_ABI,
-        constructor_args_fn = lambda chain_id: [
-            _network_addrs_or_raise(chain_id)["aave_pool"],
-            # Default minProfitWei = 0.001 ETH
-            1_000_000_000_000_000,
-        ],
+        constructor_args_fn = _flash_loan_arbitrage_args,
         description = (
             "Aave V3 flash-loan arbitrage: borrows WETH, swaps across "
             "Uniswap V3 and SushiSwap V2, repays Aave, keeps profit."

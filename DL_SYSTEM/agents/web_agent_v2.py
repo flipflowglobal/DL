@@ -89,6 +89,17 @@ class WebAgent:
                 "Inspect the page and refine selectors in web_agent_v2.py."
             )
 
+    def is_logged_in(self) -> bool:
+        """
+        Heuristic post-login check: a visible password field means the login
+        form is still shown (credentials rejected, captcha, 2FA, ...).
+        """
+        try:
+            field = self.page.query_selector("input[type=password]")
+            return field is None or not field.is_visible()
+        except Exception:
+            return False
+
     def close(self) -> None:
         """Close the browser and stop Playwright."""
         try:

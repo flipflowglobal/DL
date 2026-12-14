@@ -42,10 +42,14 @@ class WalletConfig:
             raise ValueError(
                 f"PRIVATE_KEY must be 32 bytes (64 hex chars), got {len(key)} chars"
             )
+        try:
+            int(key, 16)
+        except ValueError:
+            raise ValueError("PRIVATE_KEY must be hexadecimal") from None
 
         self.private_key = key
         self.rpc_url     = rpc_url
-        self.w3          = Web3(Web3.HTTPProvider(rpc_url))
+        self.w3          = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 15}))
         self.account     = self.w3.eth.account.from_key(key)
         logger.info("Wallet loaded: %s", self.account.address)
 

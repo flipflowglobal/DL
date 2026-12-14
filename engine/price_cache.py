@@ -43,7 +43,11 @@ class _PriceCache:
 
     - TTL defaults to 5 seconds (configurable via PRICE_CACHE_TTL env var).
     - Re-entrant lock (RLock) allows the same thread to call get() recursively.
-    - Falls back to FALLBACK_ETH_PRICE if the first fetch raises.
+    - get() (legacy API) falls back to FALLBACK_ETH_PRICE if the first fetch
+      raises.  That configured number is NOT market data, so every trading
+      code path in engine/ uses get_or_none() instead, which returns None
+      when no real price is available and never serves a value older than
+      max_stale seconds (PRICE_MAX_STALE_SECS, default 60).
     """
 
     _instance: Optional["_PriceCache"] = None
@@ -57,6 +61,7 @@ class _PriceCache:
                 inst._timestamp: float         = 0.0
                 inst._ttl: float               = float(os.getenv("PRICE_CACHE_TTL", "5.0"))
                 inst._fallback: float          = float(os.getenv("FALLBACK_ETH_PRICE", "2000.0"))
+                inst._max_stale: float         = float(os.getenv("PRICE_MAX_STALE_SECS", "60.0"))
                 inst._lock = threading.RLock()
                 inst._hits: int   = 0     # telemetry: cache hits
                 inst._misses: int = 0     # telemetry: cache misses
@@ -100,8 +105,76 @@ class _PriceCache:
                 logger.warning("Using stale price $%.2f (fetch failed)", self._price)
                 return self._price
 
-            logger.warning("No price available, using fallback $%.2f", self._fallback)
+            logger.error(
+                "No price available — returning configured FALLBACK_ETH_PRICE $%.2f "
+                "(NOT market data; use get_or_none() for trading decisions)",
+                self._fallback,
+            )
             return self._fallback
+
+    def get_or_none(
+        self,
+        fetch_fn: Callable[[], Optional[float]],
+        max_stale: Optional[float] = None,
+    ) -> Optional[float]:
+        """
+        Honest variant of get(): never fabricates a price.
+
+        Returns the cached price while fresh (age < TTL); otherwise calls
+        fetch_fn().  If the fetch fails, a previously fetched real price is
+        returned only while its age is below ``max_stale`` seconds (default
+        PRICE_MAX_STALE_SECS); beyond that None is returned so callers can
+        skip the cycle instead of trading on an invented or ancient number.
+        """
+        limit = self._max_stale if max_stale is None else float(max_stale)
+        with self._lock:
+            now = time.monotonic()
+            if self._price is not None and (now - self._timestamp) < self._ttl:
+                self._hits += 1
+                return self._price
+
+            self._misses += 1
+            try:
+                result = fetch_fn()
+                if result is not None and float(result) > 0.0:
+                    self._price     = float(result)
+                    self._timestamp = now
+                    return self._price
+            except Exception as exc:
+                logger.warning("fetch_fn raised: %s", exc)
+
+            if self._price is not None and (now - self._timestamp) < limit:
+                logger.warning(
+                    "Using stale price $%.2f (age %.1fs, fetch failed)",
+                    self._price, now - self._timestamp,
+                )
+                return self._price
+
+            logger.error("No real ETH/USD price available (fetch failed, no usable cache)")
+            return None
+
+    def put(self, price: float) -> None:
+        """Store a freshly fetched real price (e.g. from an async fetch)."""
+        price = float(price)
+        if price <= 0.0:
+            raise ValueError(f"price must be > 0, got {price}")
+        with self._lock:
+            self._price     = price
+            self._timestamp = time.monotonic()
+
+    def peek_fresh(self) -> Optional[float]:
+        """Return the cached price only if it is still within the TTL window."""
+        with self._lock:
+            if self._price is not None and (time.monotonic() - self._timestamp) < self._ttl:
+                return self._price
+            return None
+
+    def age(self) -> Optional[float]:
+        """Seconds since the cached price was fetched (None if empty)."""
+        with self._lock:
+            if self._price is None:
+                return None
+            return time.monotonic() - self._timestamp
 
     def invalidate(self) -> None:
         """Force the next get() call to fetch a fresh price."""

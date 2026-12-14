@@ -1,24 +1,32 @@
 """
 engine/market_data.py — Live ETH/USD price feed with async support.
 
-Changes vs original:
   - Uses the shared PriceCache singleton to eliminate duplicate HTTP calls.
-  - Adds get_price_async() for use in async trading loops (httpx, no blocking).
-  - FALLBACK_PRICE is now configurable via FALLBACK_ETH_PRICE env var.
-  - Connection kept alive via httpx session (persistent TCP connection).
+  - get_price_async() for use in async trading loops (httpx, no blocking).
+  - Never invents a price: when CoinGecko is unreachable and no recent real
+    price is cached, both get_price() and get_price_async() return None and
+    callers (trade.py, autonomy.py, flashloan_terminal.py) skip the cycle.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+from typing import Optional
+
 import requests
 
 from engine.price_cache import price_cache
 
 logger = logging.getLogger("aureon.market_data")
 
-_FALLBACK = float(os.getenv("FALLBACK_ETH_PRICE", "2000.0"))
+
+def _parse_coingecko(payload: dict) -> float:
+    """Extract and validate ETH/USD from a CoinGecko simple/price response."""
+    price = float(payload["ethereum"]["usd"])
+    if not price > 0:
+        raise ValueError(f"CoinGecko returned non-positive price: {price!r}")
+    return price
 
 
 class MarketData:
@@ -33,42 +41,43 @@ class MarketData:
         os.getenv("COINGECKO_BASE_URL", "https://api.coingecko.com")
         + "/api/v3/simple/price?ids=ethereum&vs_currencies=usd"
     )
-    FALLBACK_PRICE: float = _FALLBACK
 
     def __init__(self, symbol: str = "ETH", currency: str = "USD"):
+        if (symbol.upper(), currency.upper()) != ("ETH", "USD"):
+            # The endpoint above is hard-wired to ethereum/usd; silently
+            # returning an ETH price for another symbol would be wrong data.
+            raise ValueError(f"MarketData only supports ETH/USD, got {symbol}/{currency}")
         self.symbol   = symbol
         self.currency = currency
 
     # ── synchronous (used by trade.py, run_in_executor) ───────────────────────
 
     def _fetch(self) -> float:
-        """Raw HTTP fetch — called by price_cache.get() on cache miss only."""
+        """Raw HTTP fetch — called by the price cache on cache miss only."""
         r = requests.get(self.COINGECKO_URL, timeout=5)
         r.raise_for_status()
-        return float(r.json()["ethereum"]["usd"])
+        return _parse_coingecko(r.json())
 
-    def get_price(self) -> float:
+    def get_price(self) -> Optional[float]:
         """
-        Return the current ETH/USD price.
+        Return the current ETH/USD price, or None if no real price is available.
 
         Uses the process-global PriceCache: at most one HTTP request per TTL
-        window (default 5 s) regardless of how many callers invoke this method.
-        Falls back to FALLBACK_PRICE on network failure.
+        window (default 5 s).  On fetch failure a previously fetched price is
+        reused only while younger than PRICE_MAX_STALE_SECS.
         """
-        return price_cache.get(self._fetch)
+        return price_cache.get_or_none(self._fetch)
 
     # ── async (used directly from asyncio loops) ──────────────────────────────
 
-    async def get_price_async(self) -> float:
+    async def get_price_async(self) -> Optional[float]:
         """
         Async version — uses httpx for non-blocking HTTP.
-        Falls back to FALLBACK_PRICE on failure.
 
-        Shares the same PriceCache so a concurrent sync call won't trigger
-        a duplicate fetch.
+        Returns None when the fetch fails and no sufficiently fresh real price
+        is cached.  Shares the PriceCache with the sync path.
         """
-        # Fast path: return cached value without touching httpx
-        cached = price_cache.peek()
+        cached = price_cache.peek_fresh()
         if cached is not None:
             return cached
 
@@ -77,10 +86,14 @@ class MarketData:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 r = await client.get(self.COINGECKO_URL)
                 r.raise_for_status()
-                price = float(r.json()["ethereum"]["usd"])
-                # Manually populate the cache so sync callers benefit too
-                price_cache.get(lambda: price)
-                return price
+                price = _parse_coingecko(r.json())
+            price_cache.put(price)
+            return price
         except Exception as exc:
-            logger.warning("async fetch failed (%s), using fallback %.2f", exc, self.FALLBACK_PRICE)
-            return self.FALLBACK_PRICE
+            logger.warning("async ETH/USD fetch failed: %s", exc)
+            # Re-use a recent real price if one exists (bounded staleness);
+            # the fetch function here deliberately fails so no new HTTP call
+            # is made from inside the event loop.
+            def _no_fetch() -> Optional[float]:
+                return None
+            return price_cache.get_or_none(_no_fetch)

@@ -24,7 +24,8 @@ Formal Specification
 
   Postconditions:
     - ``AlchemyClient.w3`` is a connected Web3 instance (``is_connected()``)
-    - ``get_eip1559_fees()`` always returns three positive integers
+    - ``get_eip1559_fees()`` returns three positive integers read from the
+      chain, or raises ``FeeEstimationError`` (no invented fee values)
     - ``websocket_url`` returns wss:// equivalent for Alchemy URLs, else None
 
   Invariants:
@@ -73,6 +74,14 @@ _ALCHEMY_RE = re.compile(
     r"^https?://[a-z0-9-]+\.g\.alchemy\.com/v2/([A-Za-z0-9_-]+)$",
     re.IGNORECASE,
 )
+
+
+class FeeEstimationError(RuntimeError):
+    """Raised when the base fee cannot be read from the chain."""
+
+
+class GasEstimationError(ValueError):
+    """Raised when eth_estimateGas fails — almost always a would-revert tx."""
 
 
 def _env_fallback_urls() -> List[str]:
@@ -233,23 +242,20 @@ class AlchemyClient:
           max_priority_fee_wei = tip to block proposer (Alchemy oracle or default)
           max_fee_wei          = hard cap = base_fee × buffer + priority_fee
 
-        On any failure, returns safe conservative estimates.
+        Raises FeeEstimationError if the base fee cannot be read: a guessed
+        base fee either overpays or produces a tx that never gets included,
+        and for a pricing decision it would be invented data.  (Only the
+        *tip* has a configured default, DEFAULT_PRIORITY_FEE_GWEI, used when
+        the node lacks eth_maxPriorityFeePerGas — the tip is a policy choice.)
         """
         try:
             base_fee = self._get_base_fee()
-            priority = self._get_priority_fee()
-            max_fee  = int(base_fee * GAS_FEE_BUFFER_MULTIPLIER) + priority
-            return (base_fee, priority, max_fee)
         except Exception as exc:
-            # Conservative fallback: 30 gwei base + 2 gwei tip
-            print(f"[AlchemyClient] Fee estimation failed ({exc}), using fallback")
-            base_fallback     = Web3.to_wei(30, "gwei")
-            priority_fallback = Web3.to_wei(DEFAULT_PRIORITY_FEE_GWEI, "gwei")
-            return (
-                base_fallback,
-                priority_fallback,
-                base_fallback + priority_fallback,
-            )
+            logger.error("EIP-1559 base fee unavailable: %s", exc)
+            raise FeeEstimationError(f"cannot read baseFeePerGas: {exc}") from exc
+        priority = self._get_priority_fee()
+        max_fee  = int(base_fee * GAS_FEE_BUFFER_MULTIPLIER) + priority
+        return (base_fee, priority, max_fee)
 
     def _get_base_fee(self) -> int:
         """Return baseFeePerGas from the pending block header (retried, with RPC failover)."""
@@ -311,14 +317,17 @@ class AlchemyClient:
     def estimate_gas(self, tx_params: dict) -> int:
         """
         Call ``eth_estimateGas`` and return result + 20 % safety buffer.
-        Returns 300_000 on failure (conservative upper bound for a swap).
+
+        Raises GasEstimationError on failure.  eth_estimateGas fails mainly
+        when the transaction would revert; substituting a fixed gas limit
+        would broadcast a doomed transaction and burn its gas.
         """
         try:
             estimated = self._call_with_failover(lambda: self._w3.eth.estimate_gas(tx_params))
-            return int(estimated * 1.20)   # +20 % buffer
         except Exception as exc:
-            print(f"[AlchemyClient] estimate_gas failed ({exc}), using 300_000")
-            return 300_000
+            logger.error("estimate_gas failed: %s", exc)
+            raise GasEstimationError(f"eth_estimateGas failed (tx would likely revert): {exc}") from exc
+        return int(estimated * 1.20)   # +20 % buffer
 
     # ── repr ─────────────────────────────────────────────────────────────────
 

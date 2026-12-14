@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Optional
+import os
+from typing import Optional, Tuple
 
 from web3 import Web3
 
@@ -27,9 +28,12 @@ from engine.mainnet.rpc_retry import rpc_retry
 logger = logging.getLogger("aureon.uniswap_v3")
 
 # ── Mainnet constants ─────────────────────────────────────────────────────────
-QUOTER_ADDRESS = "0xb27308f9F90D607463bb33eA1BeBb41C27CE5AB6"
-WETH_ADDRESS   = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
-USDC_ADDRESS   = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+# Defaults are Ethereum mainnet; override for other chains (same env names
+# as engine/execution/swap_executor.py so both modules agree on the tokens).
+QUOTER_ADDRESS = os.getenv("UNISWAP_QUOTER_ADDRESS", "0xb27308f9F90D607463bb33eA1BeBb41C27CE5AB6")
+WETH_ADDRESS   = os.getenv("WETH_ADDRESS", "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2")
+USDC_ADDRESS   = os.getenv("USDC_ADDRESS", "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48")
+FEE_TIERS      = (500, 3000, 10000)
 
 # Pool fee tiers (basis points × 100): 0.05 %, 0.3 %, 1 %
 FEE_LOW    = 500
@@ -149,6 +153,33 @@ class UniswapV3:
             if isinstance(r, float) and r > 0
         ]
         return max(prices) if prices else None
+
+    # ── best-tier raw quotes (used for fee-inclusive round-trip arbitrage) ────
+
+    def best_quote_weth_to_usdc(self, amount_wei: int = _ONE_ETH_WEI) -> Optional[Tuple[int, int]]:
+        """
+        Best (largest) USDC output for selling ``amount_wei`` WETH across all
+        fee tiers.  Returns (usdc_raw_6dp, fee_tier) or None if every tier fails.
+        The Quoter result already includes the pool fee and price impact.
+        """
+        return self._best_quote(self._weth, self._usdc, int(amount_wei))
+
+    def best_quote_usdc_to_weth(self, usdc_raw: int) -> Optional[Tuple[int, int]]:
+        """
+        Best (largest) WETH output (wei) for selling ``usdc_raw`` USDC units
+        across all fee tiers.  Returns (weth_wei, fee_tier) or None.
+        """
+        return self._best_quote(self._usdc, self._weth, int(usdc_raw))
+
+    def _best_quote(self, token_in: str, token_out: str, amount_in: int) -> Optional[Tuple[int, int]]:
+        if amount_in <= 0:
+            return None
+        best: Optional[Tuple[int, int]] = None
+        for fee in FEE_TIERS:
+            out = self.quote_token_out(token_in, token_out, amount_in, fee)
+            if out is not None and out > 0 and (best is None or out > best[0]):
+                best = (int(out), fee)
+        return best
 
     # ── generic quote ─────────────────────────────────────────────────────────
 

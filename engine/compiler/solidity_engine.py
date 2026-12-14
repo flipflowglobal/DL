@@ -12,11 +12,12 @@ contracts.  Designed to outperform browser-based tools (Remix, etc.) through:
                              provided; falls back to raw Web3 fee_history otherwise
   • One-shot pipeline       — compile → verify → deploy → update .env
 
-Resilience layers (same pattern as ResilientPriceEngine / compiler.py):
-  1. py-solc-x native binary   fastest; Linux x86_64 / macOS
-  2. ARM64 solc-bin download   Termux / Android aarch64
-  3. Solidity compiler HTTP API  online fallback, any platform
-  4. Embedded verified bytecode  offline fallback, always works
+Compilation layers (tried in order):
+  1. py-solc-x native binary      Linux x86_64 / macOS
+  2. Local solc on PATH / $SOLC_BINARY (e.g. Termux `pkg install solidity`),
+     used only if its version equals the spec's solc_version
+  3. Remote compiler HTTP API     opt-in only (NEXUS_ALLOW_REMOTE_COMPILER=true)
+If all fail, compile() raises — there is no pre-baked bytecode fallback.
 
 Usage
 -----
@@ -42,8 +43,8 @@ from __future__ import annotations
 
 import json
 import logging
-import platform
-import stat
+import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -63,22 +64,10 @@ log = logging.getLogger("aureon.nexus_compiler")
 
 BUILD_DIR = Path(__file__).parent.parent.parent / "build" / "solidity"
 
-# ── Verified embedded bytecode for offline fallback ───────────────────────────
-# Pre-compiled FlashLoanArbitrage (Sepolia pool 0x6Ae43d…, solc 0.8.20, 1M runs)
-_EMBEDDED: dict[str, dict[str, str]] = {
-    "FlashLoanArbitrage:sepolia": {
-        "bytecode": (
-            "608060405234801561000f575f80fd5b50604051610a33380380610a3383398101604081905261002e91610083565b5f"
-            "80546001600160a01b031990811633178255600180546001600160a01b03851692168217905560405190917ff40fcec2"
-            "1964ffb566044d083b4073f29f7f7929110ea19e1b3ebe375d89055e91a2506100b0565b5f6020828403121561009357"
-            "5f80fd5b81516001600160a01b03811681146100a9575f80fd5b9392505050565b610976806100bd5f395ff3fe608060"
-            "405234801561000f575f80fd5b506004361061006f575f3560e01c8063839006f21161004d578063839006f2146100f5"
-            "5780638da5cb5b14610108578063da2ca9b514610127575f80fd5b80630b187dd3146100735780631b11d0ff14610088"
-            "5780632301d775146100b0575b5f80fd5b6100866100813660046107cb565b61013a565b005b61009b610096366004"
-        ),
-    },
-}
-
+# Remote compiler services are untrusted: bytecode returned by a third party
+# would be signed and deployed with the operator's key without any way to
+# check it matches the source.  Layer 3 is therefore opt-in.
+_ALLOW_REMOTE_COMPILER = os.getenv("NEXUS_ALLOW_REMOTE_COMPILER", "false").lower() in ("1", "true", "yes")
 
 # ── Compile result dataclass ──────────────────────────────────────────────────
 
@@ -92,7 +81,7 @@ class CompileResult:
     abi:           list[dict[str, Any]]
     source_hash:   str          # keccak256 of the Solidity source
     bytecode_hash: str          # keccak256 of the bytecode
-    layer:         int          # compilation layer that succeeded (1-4)
+    layer:         int          # compilation layer that succeeded (1-3)
     elapsed_s:     float = 0.0  # compilation wall time
     optimize_runs: int   = 200
     extra:         dict  = field(default_factory=dict)
@@ -125,7 +114,7 @@ class CompileResult:
 
 class NexusSolidityEngine:
     """
-    4-layer resilient Solidity compiler for flash-loan contracts.
+    Multi-layer Solidity compiler for flash-loan contracts.
 
     Improvements over compiler.py (and Remix IDE):
       - Compile cache skips redundant recompilation
@@ -148,7 +137,7 @@ class NexusSolidityEngine:
         force: bool = False,
     ) -> CompileResult:
         """
-        Compile a contract through the 4-layer resilience chain.
+        Compile a contract through the compilation layers (see module doc).
 
         Parameters
         ----------
@@ -281,11 +270,11 @@ class NexusSolidityEngine:
         contract    = w3.eth.contract(abi=result.abi, bytecode=result.bytecode_hex)
         constructor = spec.constructor_args(chain_id)
 
-        # Nonce: use AlchemyClient's pending-aware tracker when available
+        # Nonce: pending-aware so an unmined tx is never replaced by accident
         if client is not None:
             nonce = client.get_nonce(account.address, pending=True)
         else:
-            nonce = w3.eth.get_transaction_count(account.address)
+            nonce = w3.eth.get_transaction_count(account.address, "pending")
 
         # Estimate gas
         gas_estimate = contract.constructor(*constructor).estimate_gas(
@@ -319,24 +308,31 @@ class NexusSolidityEngine:
         signed    = account.sign_transaction(deploy_tx)
         tx_hash   = w3.eth.send_raw_transaction(signed.raw_transaction)
 
-        log.info("[NEXUS] TX sent: %s", tx_hash.hex())
+        tx_hex = Web3.to_hex(tx_hash)
+        log.info("[NEXUS] TX sent: %s", tx_hex)
         log.info("[NEXUS] Waiting for confirmation (120 s) …")
 
         receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
-        address = receipt.contractAddress
+        address = receipt.get("contractAddress")
+        status  = receipt.get("status")
 
-        if not address:
+        # Geth populates contractAddress even when the constructor reverted,
+        # so the status field is authoritative.
+        if status != 1 or not address:
             raise RuntimeError(
-                f"Deploy failed — no contract address in receipt "
-                f"(status={receipt.status}, tx={tx_hash.hex()})"
+                f"Deploy failed (status={status}, contractAddress={address}, tx={tx_hex})"
             )
+        code = w3.eth.get_code(address)
+        if not code or len(code) == 0:
+            raise RuntimeError(f"Deploy failed — no runtime code at {address} (tx={tx_hex})")
 
-        effective_gas_price = getattr(receipt, "effectiveGasPrice", None) or \
+        effective_gas_price = receipt.get("effectiveGasPrice") or \
             deploy_tx.get("gasPrice") or base_tx.get("maxFeePerGas", 0)
-        cost_eth = w3.from_wei(receipt.gasUsed * effective_gas_price, "ether")
+        gas_used = int(receipt.get("gasUsed", 0))
+        cost_eth = w3.from_wei(gas_used * int(effective_gas_price), "ether")
         log.info(
-            "[NEXUS] ✓ %s deployed at %s  (gas=%d, cost≈%.6f ETH)",
-            spec.name, address, receipt.gasUsed, cost_eth,
+            "[NEXUS] ✓ %s deployed at %s  (gas=%d, cost=%.6f ETH)",
+            spec.name, address, gas_used, cost_eth,
         )
 
         self._save_address(spec.name, address)
@@ -346,17 +342,27 @@ class NexusSolidityEngine:
     def load_artifacts(self, name: str, chain_id: int) -> Optional[CompileResult]:
         """
         Load previously compiled artifacts from the build cache.
-        Returns None if no cached artifacts exist.
+
+        Manifests are named ``<name>_<chain>[_solc-X][_opt-N].json`` (see
+        _cache_path); the most recently written match is returned, after its
+        bytecode hash is re-verified.  Returns None if nothing usable exists.
         """
-        manifest = self.build_dir / f"{name}_{chain_id}.json"
-        if not manifest.exists():
-            return None
-        try:
-            data = json.loads(manifest.read_text())
-            return CompileResult(**data)
-        except Exception as exc:
-            log.debug("[NEXUS] Failed to load manifest %s: %s", manifest, exc)
-            return None
+        candidates = [
+            p for p in self.build_dir.glob(f"{name}_{chain_id}*.json")
+            if not p.name.endswith(".abi.json")
+            and (p.stem == f"{name}_{chain_id}" or p.stem.startswith(f"{name}_{chain_id}_"))
+        ]
+        for manifest in sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                data = json.loads(manifest.read_text())
+                data.pop("byte_count", None)
+                result = CompileResult(**data)
+            except Exception as exc:
+                log.debug("[NEXUS] Failed to load manifest %s: %s", manifest, exc)
+                continue
+            if self.verify(result):
+                return result
+        return None
 
     def list_cached(self) -> list[dict]:
         """Return metadata for all cached compile artifacts."""
@@ -390,25 +396,20 @@ class NexusSolidityEngine:
         if result:
             return (*result, 1)
 
-        # Layer 2 — ARM64 solc binary (Termux / aarch64)
+        # Layer 2 — local solc binary (PATH / $SOLC_BINARY)
         result = self._layer_arm_solc(spec, source)
         if result:
             return (*result, 2)
 
-        # Layer 3 — Online Solidity compiler API
+        # Layer 3 — remote compiler API (opt-in, untrusted)
         result = self._layer_online_api(spec, source)
         if result:
             return (*result, 3)
 
-        # Layer 4 — Embedded verified bytecode (offline fallback)
-        result = self._layer_embedded(spec, chain_id)
-        if result:
-            log.warning("[NEXUS] Using embedded verified bytecode for %s", spec.name)
-            return (*result, 4)
-
         raise RuntimeError(
-            f"All 4 compilation layers failed for '{spec.name}'. "
-            "Ensure py-solc-x is installed or network is available."
+            f"All compilation layers failed for '{spec.name}'. Install py-solc-x, "
+            f"or put solc {spec.solc_version} on PATH / set SOLC_BINARY "
+            "(Termux: pkg install solidity)."
         )
 
     def _layer_solcx(
@@ -431,7 +432,9 @@ class NexusSolidityEngine:
                 optimize_runs=spec.optimize_runs,
             )
             for key, val in out.items():
-                if spec.name in key:
+                # keys look like "<stdin>:Name" — match the contract name
+                # exactly, not as a substring of another contract/interface
+                if key.rsplit(":", 1)[-1] == spec.name:
                     bc = val.get("bin", "")
                     if bc:
                         log.debug(
@@ -448,69 +451,64 @@ class NexusSolidityEngine:
     def _layer_arm_solc(
         self, spec: ContractSpec, source: str
     ) -> Optional[tuple[str, list]]:
-        if platform.machine().lower() not in ("aarch64", "arm64"):
+        """
+        Compile with a locally installed ``solc`` (any architecture — on
+        Termux/aarch64 ``pkg install solidity`` provides one).
+
+        The binary is $SOLC_BINARY if set, else ``solc`` on PATH.  It is used
+        only when its reported version equals ``spec.solc_version`` so the
+        bytecode matches the pinned compiler.
+        """
+        solc_bin = os.getenv("SOLC_BINARY") or shutil.which("solc")
+        if not solc_bin:
+            log.debug("[NEXUS] no local solc binary — skipping layer 2")
             return None
 
-        bin_dir  = Path.home() / ".solc-arm"
-        bin_dir.mkdir(exist_ok=True)
-        solc_bin = bin_dir / f"solc-{spec.solc_version}"
-
-        if not solc_bin.exists():
-            commit_map = {"0.8.20": "bf5f35e1", "0.8.24": "e11b9ed9"}
-            commit     = commit_map.get(spec.solc_version, "bf5f35e1")
-            url = (
-                f"https://github.com/ethereum/solc-bin/raw/gh-pages/"
-                f"linux-aarch64/solc-linux-aarch64-v{spec.solc_version}+commit.{commit}"
+        try:
+            ver = subprocess.run(
+                [solc_bin, "--version"], capture_output=True, text=True, timeout=15,
             )
-            log.info("[NEXUS] Downloading ARM64 solc %s …", spec.solc_version)
-            try:
-                resp = requests.get(url, timeout=30)
-                resp.raise_for_status()
-                solc_bin.write_bytes(resp.content)
-                solc_bin.chmod(solc_bin.stat().st_mode | stat.S_IEXEC)
-            except Exception as exc:
-                log.debug("[NEXUS] ARM solc download failed: %s", exc)
-                return None
+        except Exception as exc:
+            log.debug("[NEXUS] local solc --version failed: %s", exc)
+            return None
+        if f"Version: {spec.solc_version}+" not in ver.stdout:
+            log.warning(
+                "[NEXUS] local solc (%s) is not version %s — skipping layer 2",
+                ver.stdout.strip().splitlines()[-1] if ver.stdout.strip() else "unknown",
+                spec.solc_version,
+            )
+            return None
 
         try:
-            with tempfile.NamedTemporaryFile(
-                suffix=".sol", mode="w", delete=False
-            ) as tf:
-                tf.write(source)
-                sol_path = tf.name
-
-            try:
+            with tempfile.TemporaryDirectory() as tmp:
+                sol_path = Path(tmp) / f"{spec.name}.sol"
+                sol_path.write_text(source)
                 proc = subprocess.run(
                     [
-                        str(solc_bin), "--abi", "--bin", "--optimize",
-                        f"--optimize-runs={spec.optimize_runs}", sol_path,
+                        solc_bin, "--combined-json", "abi,bin", "--optimize",
+                        f"--optimize-runs={spec.optimize_runs}", str(sol_path),
                     ],
-                    capture_output=True, text=True, timeout=60,
+                    capture_output=True, text=True, timeout=120,
                 )
-            finally:
-                Path(sol_path).unlink(missing_ok=True)
-
             if proc.returncode != 0:
-                log.debug("[NEXUS] ARM solc error: %s", proc.stderr[:200])
+                log.debug("[NEXUS] local solc error: %s", proc.stderr[:500])
                 return None
-
-            bytecode, abi = None, None
-            lines = proc.stdout.splitlines()
-            for i, line in enumerate(lines):
-                if "Binary:" in line and i + 1 < len(lines):
-                    bytecode = lines[i + 1].strip()
-                if "Contract JSON ABI" in line and i + 1 < len(lines):
-                    abi = json.loads(lines[i + 1].strip())
-            if abi and bytecode:
-                return bytecode, abi
+            return _parse_combined_json(proc.stdout, spec.name)
         except Exception as exc:
-            log.debug("[NEXUS] ARM solc execution failed: %s", exc)
+            log.debug("[NEXUS] local solc execution failed: %s", exc)
         return None
 
     def _layer_online_api(
         self, spec: ContractSpec, source: str
     ) -> Optional[tuple[str, list]]:
-        """Try public Solidity compiler APIs (standard JSON input format)."""
+        """
+        Remote compiler APIs (standard JSON input).  Disabled unless
+        NEXUS_ALLOW_REMOTE_COMPILER=true: their output cannot be verified
+        against the source before it is deployed with a private key.
+        """
+        if not _ALLOW_REMOTE_COMPILER:
+            log.debug("[NEXUS] remote compiler disabled (NEXUS_ALLOW_REMOTE_COMPILER)")
+            return None
         endpoints = [
             "https://remix-solidity-compiler.vercel.app/api/compile",
             "https://solidity-compiler-api.onrender.com/compile",
@@ -521,7 +519,8 @@ class NexusSolidityEngine:
             "sources":  {f"{spec.name}.sol": {"content": source}},
             "settings": {
                 "optimizer": {"enabled": True, "runs": spec.optimize_runs},
-                "evmVersion": "cancun",
+                # evmVersion left at the compiler default for spec.solc_version
+                # ("cancun" is rejected by solc < 0.8.24).
                 "outputSelection": {
                     "*": {"*": ["abi", "evm.bytecode.object"]}
                 },
@@ -542,21 +541,14 @@ class NexusSolidityEngine:
                 if cdata:
                     bc = cdata["evm"]["bytecode"]["object"]
                     if bc:
-                        log.info("[NEXUS] Online API (%s) succeeded", url)
+                        log.warning(
+                            "[NEXUS] Using UNVERIFIED bytecode from remote compiler %s", url,
+                        )
                         return bc, cdata["abi"]
             except Exception as exc:
                 log.debug("[NEXUS] Online API %s failed: %s", url, exc)
         return None
 
-    def _layer_embedded(
-        self, spec: ContractSpec, chain_id: int
-    ) -> Optional[tuple[str, list]]:
-        network = "sepolia" if chain_id != 1 else "mainnet"
-        key     = f"{spec.name}:{network}"
-        entry   = _EMBEDDED.get(key)
-        if entry:
-            return entry["bytecode"], spec.abi
-        return None
 
     # ── Cache helpers ─────────────────────────────────────────────────────────
 
@@ -650,9 +642,13 @@ class NexusSolidityEngine:
         if not env_path.exists():
             return
 
+        # FLASH_RECEIVER_ADDRESS is read by FlashLoanExecutor, trade.py --flash,
+        # flashloan_terminal.py and termux-run.sh as a NexusFlashReceiver
+        # (initiate(address,uint256,bytes,uint256)).  FlashLoanArbitrage has a
+        # different initiate() ABI, so it must NOT be written there.
         env_key_map = {
-            "FlashLoanArbitrage":  "FLASH_RECEIVER_ADDRESS",
-            "NexusFlashReceiver":  "NEXUS_RECEIVER_ADDRESS",
+            "FlashLoanArbitrage":  "FLASH_LOAN_ARBITRAGE_ADDRESS",
+            "NexusFlashReceiver":  "FLASH_RECEIVER_ADDRESS",
         }
         key = env_key_map.get(name, f"{name.upper()}_ADDRESS")
 
@@ -672,6 +668,21 @@ class NexusSolidityEngine:
 
 
 # ── Utility ───────────────────────────────────────────────────────────────────
+
+def _parse_combined_json(stdout: str, contract_name: str) -> Optional[tuple[str, list]]:
+    """Extract (bin, abi) for ``contract_name`` from ``solc --combined-json abi,bin``."""
+    data = json.loads(stdout)
+    for key, val in data.get("contracts", {}).items():
+        if key.rsplit(":", 1)[-1] != contract_name:
+            continue
+        bc  = val.get("bin", "")
+        abi = val.get("abi", [])
+        if isinstance(abi, str):        # solc < 0.8.10 emits the ABI as a JSON string
+            abi = json.loads(abi)
+        if bc:
+            return bc, abi
+    return None
+
 
 def _keccak256(data: bytes) -> str:
     """Return keccak256 hex digest of data."""

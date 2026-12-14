@@ -143,8 +143,10 @@ SELECT
     block_number,
     checked_at
 FROM chain_health
-WHERE checked_at = (
-    SELECT MAX(checked_at) FROM chain_health ch2
+WHERE id = (
+    -- latest sample per chain; id is monotonic, checked_at only has
+    -- 1-second resolution and can tie
+    SELECT MAX(id) FROM chain_health ch2
     WHERE ch2.chain = chain_health.chain
 )
 ORDER BY chain;
@@ -184,4 +186,21 @@ BEGIN
         total_gross    = total_gross    + NEW.gross_profit,
         total_gas      = total_gas      + NEW.gas_cost,
         total_net      = total_net      + (NEW.gross_profit - NEW.fee_paid - NEW.gas_cost);
+END;
+
+-- A trade that was counted as 'success' and later changes status (e.g. a
+-- reorg turns it into 'reverted') must be removed from the summary again.
+CREATE TRIGGER IF NOT EXISTS trg_flash_trade_summary_revert
+AFTER UPDATE OF status ON flash_trades
+WHEN OLD.status = 'success' AND NEW.status != 'success'
+BEGIN
+    UPDATE revenue_summary SET
+        trade_count    = trade_count    - 1,
+        total_borrowed = total_borrowed - OLD.amount_borrowed,
+        total_fees     = total_fees     - OLD.fee_paid,
+        total_gross    = total_gross    - OLD.gross_profit,
+        total_gas      = total_gas      - OLD.gas_cost,
+        total_net      = total_net      - (OLD.gross_profit - OLD.fee_paid - OLD.gas_cost)
+    WHERE period_date = date(OLD.created_at)
+      AND chain = OLD.chain AND project = OLD.project;
 END;

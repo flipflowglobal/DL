@@ -37,5 +37,7 @@ class WebAgent:
         self.page.click(selector)
 
     def close(self):
-        self.browser.close()
-        self.pw.stop()
+        try:
+            self.browser.close()
+        finally:
+            self.pw.stop()
