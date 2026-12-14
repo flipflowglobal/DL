@@ -1,25 +1,19 @@
-from ..agents.web_agent_v2 import WebAgent
+"""Galxe integration — signs in with GALXE_EMAIL / GALXE_PASSWORD (see _session)."""
+
+from __future__ import annotations
+
+from typing import Any, Dict
+
 from ..core.config_loader import Config
-import time
+from ._session import run_login_session
 
 
-def run_galxe_task(task):
-    agent = WebAgent()
-
-    try:
-        agent.goto("https://galxe.com")
-        time.sleep(3)
-
-        agent.login_generic(Config.GALXE_EMAIL, Config.GALXE_PASSWORD)
-        time.sleep(5)
-
-        agent.goto("https://galxe.com/quests")
-        time.sleep(5)
-
-        return {"status": "executed", "platform": "galxe"}
-
-    except Exception as e:
-        return {"status": "error", "error": str(e)}
-
-    finally:
-        agent.close()
+def run_galxe_task(task: dict, agent_factory=None) -> Dict[str, Any]:
+    return run_login_session(
+        "galxe",
+        "https://galxe.com",
+        Config.GALXE_EMAIL,
+        Config.GALXE_PASSWORD,
+        after_login_url=(task or {}).get("url") or "https://galxe.com/quests",
+        agent_factory=agent_factory,
+    )

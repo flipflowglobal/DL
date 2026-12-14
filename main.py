@@ -113,10 +113,9 @@ async def _revenue_monitor_loop(interval: float) -> None:
 async def _dlsystem_loop(interval: float) -> None:
     """Run the DL_SYSTEM orchestrator cycle periodically in a worker thread."""
     orch = _DLOrchestrator()
-    running_loop = asyncio.get_event_loop()
     while True:
         try:
-            await running_loop.run_in_executor(None, orch.run_cycle)
+            await asyncio.to_thread(orch.run_cycle)
             _dlsystem_state["cycles"] += 1
             _dlsystem_state["last_cycle_at"] = _dt_rev.now(_tz_rev.utc).isoformat()
             _dlsystem_state["last_error"] = None
@@ -156,8 +155,8 @@ class BatchCreateRequest(BaseModel):
 
 class PatchAgentRequest(BaseModel):
     """Body for PATCH /agents/{id} — update mutable agent config fields."""
-    min_profit_usd: Optional[float] = Field(None, description="New min profit threshold")
-    scan_interval:  Optional[int]   = Field(None, description="New scan interval in seconds")
+    min_profit_usd: Optional[float] = Field(None, ge=0, description="New min profit threshold")
+    scan_interval:  Optional[int]   = Field(None, gt=0, le=3600, description="New scan interval in seconds")
     dry_run:        Optional[bool]  = Field(None, description="Toggle dry-run mode")
 
 
@@ -218,7 +217,8 @@ async def lifespan(app: FastAPI):
     yield
 
     # ── Teardown ─────────────────────────────────────────────────────────────
-    for _bg_task in (_revenue_monitor_task, _dlsystem_task):
+    loop.running = False
+    for _bg_task in (_agent_task, _revenue_monitor_task, _dlsystem_task):
         if _bg_task is not None:
             _bg_task.cancel()
             try:
@@ -236,7 +236,6 @@ async def lifespan(app: FastAPI):
     if _HOTSWAP_AVAILABLE and _hotswap_ctl:
         _hotswap_ctl.stop()
 
-    loop.running = False
     await memory.close()
 
 
@@ -301,6 +300,7 @@ async def health() -> dict:
         result["database"] = "ok"
     except Exception as exc:
         result["database"] = f"error: {exc}"
+        result["status"] = "degraded"
 
     # Watchdog state
     if _WATCHDOG_AVAILABLE and _watchdog_kernel and _watchdog_kernel._started:
@@ -369,6 +369,13 @@ async def start_aureon_agent(agent_id: str) -> JSONResponse:
             status_code=409,
             detail="Agent loop is already running. POST /aureon/stop first.",
         )
+    if _agent_task is not None and not _agent_task.done():
+        # stop was requested but the previous loop has not finished its
+        # current cycle yet — starting now would run two loops concurrently
+        raise HTTPException(
+            status_code=409,
+            detail="Previous agent loop is still shutting down. Retry shortly.",
+        )
 
     loop.running = True
     _agent_task = asyncio.create_task(loop.run(agent_id))
@@ -434,6 +441,8 @@ async def create_agent(req: CreateAgentRequest) -> Dict[str, Any]:
         agent = registry.create(config)
     except RuntimeError as exc:
         raise HTTPException(status_code=429, detail=str(exc))
+    except ValueError as exc:  # e.g. malformed private_key
+        raise HTTPException(status_code=400, detail=str(exc))
 
     return {
         "agent_id":       agent.id,
@@ -527,7 +536,7 @@ async def delete_agent(agent_id: str) -> None:
     agent = registry.get(agent_id)
     if not agent:
         raise HTTPException(status_code=404, detail=f"Agent {agent_id!r} not found")
-    await agent.stop()
+    await registry.stop(agent_id)
     registry.remove(agent_id)
 
 
@@ -588,8 +597,8 @@ async def batch_create_agents(req: BatchCreateRequest) -> Dict[str, Any]:
                 "strategy":       agent.config.strategy.value,
                 "wallet_address": agent.wallet["address"],
             })
-        except RuntimeError:
-            errors.append({"name": agent_req.name, "error": "Agent creation failed"})
+        except (RuntimeError, ValueError) as exc:
+            errors.append({"name": agent_req.name, "error": str(exc) or type(exc).__name__})
 
     return {"created": created, "errors": errors, "count": len(created)}
 
@@ -766,8 +775,13 @@ async def revenue_summary(date: Optional[str] = None) -> dict:
     """Aggregated revenue for a day (default today) from the revenue DB."""
     if not _REVENUE_AVAILABLE:
         raise HTTPException(status_code=503, detail="revenue_system unavailable")
-    rows = _revenue_daily_summary(_REPO_DIR, date)
-    return {"date": date, "rows": rows}
+    try:
+        rows = await asyncio.to_thread(_revenue_daily_summary, _REPO_DIR, date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="date must be YYYY-MM-DD")
+    if rows is None:
+        raise HTTPException(status_code=503, detail="revenue database unreadable")
+    return {"date": date or _dt_rev.now(_tz_rev.utc).date().isoformat(), "rows": rows}
 
 
 @app.get("/revenue/total", summary="Total net profit (all time)")
@@ -775,7 +789,9 @@ async def revenue_total(chain: Optional[str] = None, project: Optional[str] = No
     """Total net profit across all recorded trades, optionally filtered."""
     if not _REVENUE_AVAILABLE:
         raise HTTPException(status_code=503, detail="revenue_system unavailable")
-    total = _revenue_total_net(_REPO_DIR, chain, project)
+    total = await asyncio.to_thread(_revenue_total_net, _REPO_DIR, chain, project)
+    if total is None:
+        raise HTTPException(status_code=503, detail="revenue database unreadable")
     return {"chain": chain, "project": project, "net_profit_usd": total}
 
 

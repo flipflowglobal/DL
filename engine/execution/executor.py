@@ -37,10 +37,13 @@ class Executor:
     def execute_buy(
         self, portfolio: Portfolio, price: float, amount: float
     ) -> bool:
-        """Execute a simulated BUY and log the result."""
-        success = portfolio.buy(price, amount)
+        """
+        Execute a simulated (paper) BUY at ``price`` and record it in the
+        portfolio's trade log.  Returns False if the paper balance is short.
+        """
+        success = portfolio.log_trade("BUY", price, amount, None)
         if success:
-            logger.info("BUY  %.4f ETH @ $%,.2f", amount, price)
+            logger.info("PAPER BUY  %.4f ETH @ $%.2f", amount, price)
         else:
             logger.warning("BUY  FAILED — insufficient USD balance")
         return success
@@ -48,10 +51,10 @@ class Executor:
     def execute_sell(
         self, portfolio: Portfolio, price: float, amount: float
     ) -> bool:
-        """Execute a simulated SELL and log the result."""
-        success = portfolio.sell(price, amount)
+        """Execute a simulated (paper) SELL and record it in the trade log."""
+        success = portfolio.log_trade("SELL", price, amount, None)
         if success:
-            logger.info("SELL %.4f ETH @ $%,.2f", amount, price)
+            logger.info("PAPER SELL %.4f ETH @ $%.2f", amount, price)
         else:
             logger.warning("SELL FAILED — insufficient ETH balance")
         return success

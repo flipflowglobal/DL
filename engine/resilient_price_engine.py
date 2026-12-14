@@ -9,7 +9,8 @@ Priority chain (tried in order, falls through on any failure):
      ↓ fail (RPC unavailable)
   3. Python CoinGecko (shared cache)   ~200-500 ms HTTPS, TTL-cached
      ↓ fail (no internet)
-  4. Static fallback  ($2000 config)   ~0 µs, always succeeds
+  4. Unavailable — returns {} so callers skip the cycle.  No static or
+     invented price is ever returned.
 
 Each layer is tried independently. A Rust crash does NOT crash Python.
 A Python exception does NOT stop Rust from continuing to serve other callers.
@@ -20,8 +21,10 @@ Key design decisions:
     of how many callers hit this simultaneously
   - Circuit breaker per source — broken source is skipped for CIRCUIT_OPEN_SECS
     before retrying, preventing latency pileup on a dead RPC
-  - All paths return the same base dict shape: {"uniswap_v3": float, "sushiswap": float}
-    and include {"kalman_filtered": float} when the optional Kalman filter is available
+  - Each key names the venue that actually produced the number:
+      Rust / Python RPC layers → {"uniswap_v3": float, "sushiswap": float}
+      CoinGecko layer          → {"coingecko": float}   (CEX aggregate, not a DEX quote)
+    plus {"kalman_filtered": float} when the optional Kalman filter is available.
 """
 
 import asyncio
@@ -47,7 +50,6 @@ def _safe_float_env(key: str, default: float) -> float:
         logger.warning("Invalid %s=%r, using default %.1f", key, val, default)
         return default
 
-FALLBACK_PRICE     = _safe_float_env("FALLBACK_ETH_PRICE", 2000.0)
 RUST_TIMEOUT       = _safe_float_env("RUST_SIDECAR_TIMEOUT", 0.5)
 PYTHON_RPC_TIMEOUT = _safe_float_env("PYTHON_RPC_TIMEOUT", 8.0)
 CIRCUIT_OPEN_SECS  = _safe_float_env("CIRCUIT_OPEN_SECS", 30.0)
@@ -130,7 +132,9 @@ class ResilientPriceEngine:
     async def get_prices(self) -> dict:
         """
         Return ETH price map from the fastest available source.
-        Always returns a dict — never raises.
+
+        Always returns a dict and never raises; the dict is EMPTY when every
+        real source failed (callers must treat that as "no price").
         """
         self._stats["total_calls"] += 1
 
@@ -149,12 +153,10 @@ class ResilientPriceEngine:
             self._stats["gecko_hits"] += 1
             return await self._attach_kalman(prices)
 
-        # Layer 4: static fallback — always succeeds
+        # Layer 4: nothing real is available — report it honestly.
         self._stats["fallback_hits"] += 1
-        logger.error("ALL price sources failed — using static fallback $%.2f", FALLBACK_PRICE)
-        return await self._attach_kalman(
-            {"uniswap_v3": FALLBACK_PRICE, "sushiswap": FALLBACK_PRICE}
-        )
+        logger.error("ALL price sources failed — no ETH price available this cycle")
+        return {}
 
     def _select_kalman_reference_price(self, prices: dict) -> float:
         """Select a deterministic reference price for Kalman smoothing."""
@@ -215,11 +217,12 @@ class ResilientPriceEngine:
         try:
             data = await self._supervisor.fetch_prices()
             if data and isinstance(data, dict):
+                from engine.dex.liquidity_monitor import _NON_PRICE_KEYS
                 prices = {
                     k: float(v) for k, v in data.items()
-                    if isinstance(v, (int, float)) and k not in ("cache_hit", "arbitrage")
+                    if isinstance(v, (int, float)) and not isinstance(v, bool)
+                    and v > 0 and k not in _NON_PRICE_KEYS
                 }
-                prices.pop("source", None)
                 if prices:
                     self._cb_rust.record_success()
                     return prices
@@ -245,7 +248,10 @@ class ResilientPriceEngine:
             if self._sushi:
                 tasks.append(self._sushi_price_async())
 
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            results = await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=PYTHON_RPC_TIMEOUT,
+            )
             prices  = {}
 
             if self._uni and len(results) > 0:
@@ -262,6 +268,9 @@ class ResilientPriceEngine:
             if prices:
                 self._cb_python.record_success()
                 return prices
+            # Clients exist but no venue returned a quote — treat as failure so
+            # the breaker stops paying the RPC latency every cycle.
+            self._cb_python.record_failure()
 
         except Exception as exc:
             logger.debug("Python RPC layer failed: %s", exc)
@@ -313,10 +322,11 @@ class ResilientPriceEngine:
                         timeout=5
                     )
                     resp.raise_for_status()
-                    return resp.json()["ethereum"]["usd"]
+                    return float(resp.json()["ethereum"]["usd"])
 
                 loop  = asyncio.get_running_loop()
-                price = await loop.run_in_executor(None, lambda: self._cache.get(_fetch))
+                # get_or_none: never the configured FALLBACK_ETH_PRICE
+                price = await loop.run_in_executor(None, self._cache.get_or_none, _fetch)
             else:
                 # No cache available — raw async call
                 async with httpx.AsyncClient(timeout=5) as client:
@@ -324,13 +334,14 @@ class ResilientPriceEngine:
                         "https://api.coingecko.com/api/v3/simple/price"
                         "?ids=ethereum&vs_currencies=usd"
                     )
-                    price = resp.json()["ethereum"]["usd"]
+                    resp.raise_for_status()
+                    price = float(resp.json()["ethereum"]["usd"])
 
             if price and price > 0:
                 self._cb_gecko.record_success()
-                base = float(price)
-                # Return both DEX names with same base price (spread = 0, realistic for fallback)
-                return {"uniswap_v3": base, "sushiswap": base}
+                # Labelled as what it is: a CEX-aggregate price, not a DEX quote.
+                return {"coingecko": float(price)}
+            self._cb_gecko.record_failure()
 
         except Exception as exc:
             logger.debug("CoinGecko layer failed: %s", exc)

@@ -194,6 +194,8 @@ class FlashLoanArbitrageCalldata:
         deadline       : Unix timestamp; default = now + 120 s
         gas_buffer     : multiply estimatedGas by this factor (default 1.20)
         """
+        if direction not in (self.BUY_UNI_SELL_SUSHI, self.BUY_SUSHI_SELL_UNI):
+            raise ValueError(f"direction must be 0 or 1, got {direction}")
         if deadline is None:
             deadline = int(time.time()) + 120
 
@@ -210,8 +212,10 @@ class FlashLoanArbitrageCalldata:
         tx = fn.build_transaction({
             "from":  Web3.to_checksum_address(sender),
             "gas":   gas_limit,
+            # "pending": count txs still in the mempool so a second build
+            # does not reuse (and replace) an unmined transaction's nonce
             "nonce": self.w3.eth.get_transaction_count(
-                Web3.to_checksum_address(sender)
+                Web3.to_checksum_address(sender), "pending"
             ),
         })
         return tx
@@ -290,8 +294,10 @@ class NexusFlashCalldataBuilder:
         tx = fn.build_transaction({
             "from":  Web3.to_checksum_address(sender),
             "gas":   gas_limit,
+            # "pending": count txs still in the mempool so a second build
+            # does not reuse (and replace) an unmined transaction's nonce
             "nonce": self.w3.eth.get_transaction_count(
-                Web3.to_checksum_address(sender)
+                Web3.to_checksum_address(sender), "pending"
             ),
         })
         return tx

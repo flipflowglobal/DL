@@ -1,56 +1,49 @@
 #!/usr/bin/env python3
 """
-aave_flashloan.py — Flash loan via Aave V3 (Sepolia testnet).
-Borrows WETH using the flashLoan function and sends profit to your wallet.
+aave_flashloan.py — Multi-asset flash loan via Aave V3 Pool.flashLoan().
 
-IMPORTANT: This script calls Pool.flashLoan().  Aave will then call
-executeOperation() on the receiver contract.  You must deploy a contract
-that implements IFlashLoanReceiver and repays the loan + 0.05% premium.
-Set FLASH_RECEIVER_ADDRESS in .env to your deployed contract address.
+Aave transfers the assets to FLASH_RECEIVER_ADDRESS and calls its
+executeOperation(address[],uint256[],uint256[],address,bytes); the receiver
+must repay amount + premium for every asset (interestRateModes = 0) within
+the same transaction.
+
+Safety behaviour:
+  * FLASH_RECEIVER_ADDRESS is REQUIRED and must hold contract code — the old
+    behaviour of defaulting to the signer's EOA produced a transaction that
+    always reverts and burns gas.
+  * Publicly-known test keys are refused.
+  * The call is simulated (eth_call + estimateGas) before anything is signed.
+  * DRY_RUN defaults to true: simulate only. Set DRY_RUN=false to broadcast.
+  * Built-in Pool/WETH defaults are the official Aave V3 Sepolia deployment and
+    are only used when the connected chain really is Sepolia; on any other
+    chain AAVE_POOL_ADDRESS and WETH_ADDRESS must be set explicitly.
+
+Usage:
+    python aave_flashloan.py
 """
 
+from __future__ import annotations
+
 import os
+import sys
+
 from dotenv import load_dotenv
-from web3 import Web3
-from vault.wallet_config import WalletConfig
 
-load_dotenv(".env")
-
-PRIVATE_KEY = os.getenv("PRIVATE_KEY")
-RPC_URL = os.getenv("RPC_URL")
-
-if not PRIVATE_KEY:
-    raise RuntimeError("PRIVATE_KEY not set in .env")
-if not RPC_URL:
-    raise RuntimeError("RPC_URL not set in .env")
-
-# --- Initialize Web3 ---
-w3 = Web3(Web3.HTTPProvider(RPC_URL))
-if not w3.is_connected():
-    raise RuntimeError("Web3 connection failed — check RPC_URL")
-
-print("Connected to network, chain ID:", w3.eth.chain_id)
-
-# --- Setup executor wallet ---
-wallet = WalletConfig(PRIVATE_KEY, RPC_URL)
-print("Executor Wallet:", wallet.account.address)
-
-# --- Aave V3 Sepolia addresses (official) ---
-AAVE_POOL_ADDRESS = Web3.to_checksum_address(
-    os.getenv("AAVE_POOL_ADDRESS", "0x6Ae43d3271ff6888e7Fc43Fd7321a503ff738951")
-)
-WETH_ADDRESS = Web3.to_checksum_address(
-    os.getenv("WETH_ADDRESS", "0xC558DBdd856501FCd9aaF1E62eae57A9F0629a3c")
+from scripts.chain_helpers import (
+    ChainDataUnavailable,
+    PreflightFailed,
+    fetch_fee_params,
+    mask_rpc_url,
+    refuse_placeholder_key,
+    require_contract,
+    simulate_and_send,
 )
 
-PROFIT_WALLET = Web3.to_checksum_address(
-    os.getenv("PROFIT_WALLET", wallet.account.address)
-)
-FLASH_RECEIVER = Web3.to_checksum_address(
-    os.getenv("FLASH_RECEIVER_ADDRESS", wallet.account.address)
-)
+SEPOLIA_CHAIN_ID = 11155111
+# Official Aave V3 Sepolia deployment (bgd-labs/aave-address-book AaveV3Sepolia)
+SEPOLIA_AAVE_POOL = "0x6Ae43d3271ff6888e7Fc43Fd7321a503ff738951"
+SEPOLIA_WETH      = "0xC558DBdd856501FCd9aaF1E62eae57A9F0629a3c"
 
-# --- Aave V3 Pool ABI (flashLoan) ---
 AAVE_POOL_ABI = [
     {
         "inputs": [
@@ -69,40 +62,109 @@ AAVE_POOL_ABI = [
     }
 ]
 
-pool = w3.eth.contract(address=AAVE_POOL_ADDRESS, abi=AAVE_POOL_ABI)
-print("Lending Pool connected:", pool.address)
 
-# --- Flash Loan parameters ---
-BORROW_AMOUNT_ETH = float(os.getenv("FLASH_LOAN_AMOUNT_ETH", "0.01"))
-borrow_amount_wei = w3.to_wei(BORROW_AMOUNT_ETH, "ether")
+def resolve_pool_and_asset(chain_id: int, env: dict) -> tuple[str, str]:
+    """
+    Return (pool, asset) addresses for *chain_id*. Explicit env values win;
+    the Sepolia defaults are only valid on Sepolia.
+    """
+    pool = env.get("AAVE_POOL_ADDRESS") or ""
+    asset = env.get("WETH_ADDRESS") or ""
+    if chain_id == SEPOLIA_CHAIN_ID:
+        pool = pool or SEPOLIA_AAVE_POOL
+        asset = asset or SEPOLIA_WETH
+    if not pool or not asset:
+        raise PreflightFailed(
+            f"Connected to chain {chain_id}: set AAVE_POOL_ADDRESS and WETH_ADDRESS "
+            "explicitly (built-in defaults are Aave V3 Sepolia only)."
+        )
+    return pool, asset
 
-assets = [WETH_ADDRESS]
-amounts = [borrow_amount_wei]
-modes = [0]   # 0 = no debt — flash loan only (must repay within same tx)
-params = b""
-referral_code = 0
 
-print(f"Borrowing {BORROW_AMOUNT_ETH} WETH via flash loan ...")
+def _env_bool(name: str, default: str = "true") -> bool:
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes")
 
-# --- Build transaction ---
-tx = pool.functions.flashLoan(
-    FLASH_RECEIVER,   # receiverAddress (IFlashLoanReceiver contract)
-    assets,
-    amounts,
-    modes,
-    PROFIT_WALLET,    # onBehalfOf
-    params,
-    referral_code,
-).build_transaction({
-    "from": wallet.account.address,
-    "nonce":                w3.eth.get_transaction_count(wallet.account.address),
-    "gas":                  500_000,
-    "maxFeePerGas":         w3.to_wei(100, "gwei"),
-    "maxPriorityFeePerGas": w3.to_wei(2,   "gwei"),
-    "chainId":              w3.eth.chain_id,
-})
 
-# --- Sign and send ---
-signed_tx = wallet.account.sign_transaction(tx)
-tx_hash = w3.eth.send_raw_transaction(signed_tx.raw_transaction)
-print("Flash loan TX sent! TX hash:", tx_hash.hex())
+def main() -> int:
+    load_dotenv(".env")
+    from web3 import Web3
+
+    private_key = os.getenv("PRIVATE_KEY")
+    rpc_url = os.getenv("RPC_URL")
+    receiver_env = os.getenv("FLASH_RECEIVER_ADDRESS")
+    dry_run = _env_bool("DRY_RUN", "true")
+
+    if not private_key:
+        raise RuntimeError("PRIVATE_KEY not set in .env")
+    if not rpc_url:
+        raise RuntimeError("RPC_URL not set in .env")
+    if not receiver_env:
+        raise RuntimeError(
+            "FLASH_RECEIVER_ADDRESS not set — deploy a contract implementing "
+            "IFlashLoanReceiver (executeOperation for multi-asset flashLoan) first."
+        )
+    refuse_placeholder_key(private_key)
+
+    w3 = Web3(Web3.HTTPProvider(rpc_url))
+    if not w3.is_connected():
+        raise RuntimeError(f"Web3 connection failed — check RPC_URL ({mask_rpc_url(rpc_url)})")
+    chain_id = int(w3.eth.chain_id)
+    account = w3.eth.account.from_key(private_key)
+    print(f"Chain ID         : {chain_id}")
+    print(f"Executor wallet  : {account.address}")
+
+    pool_addr, asset_addr = resolve_pool_and_asset(chain_id, dict(os.environ))
+    pool_addr = Web3.to_checksum_address(pool_addr)
+    asset_addr = Web3.to_checksum_address(asset_addr)
+    receiver = Web3.to_checksum_address(receiver_env)
+    on_behalf_of = Web3.to_checksum_address(os.getenv("PROFIT_WALLET") or account.address)
+
+    require_contract(w3, pool_addr, "Aave Pool")
+    require_contract(w3, receiver, "Flash receiver")
+
+    amount_eth = float(os.getenv("FLASH_LOAN_AMOUNT_ETH", "0.01"))
+    if amount_eth <= 0:
+        raise RuntimeError("FLASH_LOAN_AMOUNT_ETH must be > 0")
+    amount_wei = Web3.to_wei(amount_eth, "ether")
+
+    pool = w3.eth.contract(address=pool_addr, abi=AAVE_POOL_ABI)
+    tx = pool.functions.flashLoan(
+        receiver,
+        [asset_addr],
+        [amount_wei],
+        [0],            # 0 = no debt: must be repaid in the same transaction
+        on_behalf_of,   # only used for modes 1/2; harmless for mode 0
+        b"",
+        0,
+    ).build_transaction({
+        "from":    account.address,
+        "nonce":   w3.eth.get_transaction_count(account.address, "pending"),
+        "chainId": chain_id,
+        "gas":     1,  # replaced by the simulated estimate below
+        **fetch_fee_params(w3),
+    })
+
+    print(f"Pool             : {pool_addr}")
+    print(f"Receiver         : {receiver}")
+    print(f"Borrow           : {amount_eth} of {asset_addr}")
+    print(f"Mode             : {'DRY RUN (simulate only)' if dry_run else 'LIVE — broadcasting'}")
+
+    result = simulate_and_send(w3, account, tx, dry_run=dry_run)
+    print(f"Simulation OK    : gas limit {result['gas']}")
+    if dry_run:
+        print("DRY_RUN=true — transaction not broadcast.")
+        return 0
+    print(f"TX hash          : {result['tx_hash']}")
+    if result["status"] != 1:
+        print(f"TX REVERTED in block {result['block_number']}")
+        return 1
+    print(f"TX confirmed     : block {result['block_number']}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (PreflightFailed, ChainDataUnavailable, RuntimeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)

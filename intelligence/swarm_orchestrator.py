@@ -70,17 +70,30 @@ class SwarmOrchestrator:
     # ── Health checker ────────────────────────────────────────────────────────
 
     async def _health_loop(self) -> None:
-        from intelligence.trading_agent import AgentStatus
         while self._running:
             await asyncio.sleep(_HEALTH_CHECK_INTERVAL)
-            for agent in self._registry._agents.values():
-                if agent.errors >= _MAX_ERRORS_BEFORE_FLAG:
-                    if agent.status == AgentStatus.RUNNING:
-                        logger.warning(
-                            "Agent %s exceeded error threshold (%d errors) — flagging ERROR",
-                            agent.id, agent.errors,
-                        )
-                        agent.status = AgentStatus.ERROR
+            self.flag_failing_agents()
+
+    def flag_failing_agents(self) -> List[str]:
+        """
+        Mark RUNNING agents whose last N cycles all failed as ERROR.
+
+        Uses *consecutive* errors so an agent that recovered from a few
+        transient failures long ago is not flagged forever.  Setting the
+        status makes the agent's own loop exit after its current sleep.
+        """
+        from intelligence.trading_agent import AgentStatus
+        flagged: List[str] = []
+        for agent in list(self._registry._agents.values()):
+            consecutive = getattr(agent, "consecutive_errors", agent.errors)
+            if consecutive >= _MAX_ERRORS_BEFORE_FLAG and agent.status == AgentStatus.RUNNING:
+                logger.warning(
+                    "Agent %s failed %d consecutive cycles — flagging ERROR",
+                    agent.id, consecutive,
+                )
+                agent.status = AgentStatus.ERROR
+                flagged.append(agent.id)
+        return flagged
 
     # ── Consensus signal ──────────────────────────────────────────────────────
 
@@ -102,17 +115,19 @@ class SwarmOrchestrator:
         total_trades = 0
 
         for agent in running:
-            last   = agent._last_result
-            action = (last.get("action") or "HOLD").upper()
-            if "BUY"  in action: votes["BUY"]  += 1
-            elif "SELL" in action: votes["SELL"] += 1
-            else:                 votes["HOLD"]  += 1
+            votes[self._classify_action(agent._last_result)] += 1
             total_pnl    += agent.total_pnl
             total_trades += agent.trades_made
 
-        majority = max(votes, key=votes.__getitem__)
+        top = max(votes.values()) if running else 0
+        leaders = [k for k, v in votes.items() if v == top]
         if not running:
             majority = "NO_CONSENSUS"
+        elif len(leaders) > 1:
+            # A tie is not a consensus — never break it arbitrarily into a trade.
+            majority = "HOLD"
+        else:
+            majority = leaders[0]
         return {
             "signal":        majority,
             "votes":         votes,
@@ -121,6 +136,24 @@ class SwarmOrchestrator:
             "total_trades":  total_trades,
             "uptime_s":      round(time.time() - self._started, 1),
         }
+
+    @staticmethod
+    def _classify_action(last_result: Dict[str, Any]) -> str:
+        """
+        Map an agent's last cycle result to BUY / SELL / HOLD.
+
+        Only the leading verb counts: "HOLD (BUY rejected …)" is a HOLD, and
+        ARB / FLASH_LOAN round-trips are market-neutral, so they vote HOLD.
+        """
+        if not last_result or last_result.get("status") not in ("ok",):
+            return "HOLD"
+        action = str(last_result.get("action") or "HOLD").strip().upper()
+        verb = action.split(" ", 1)[0] if action else "HOLD"
+        if verb == "BUY":
+            return "BUY"
+        if verb == "SELL":
+            return "SELL"
+        return "HOLD"
 
     # ── Broadcast commands ────────────────────────────────────────────────────
 
@@ -200,6 +233,7 @@ class SwarmOrchestrator:
         by_status = {}
         by_strategy = {}
         total_capital = 0.0
+        total_equity  = 0.0
         total_pnl     = 0.0
         total_errors  = 0
 
@@ -209,6 +243,8 @@ class SwarmOrchestrator:
             st = a.config.strategy.value
             by_strategy[st] = by_strategy.get(st, 0) + 1
             total_capital   += a._capital
+            mark = a._prev_price if a._prev_price > 0 else getattr(a, "_cost_basis", 0.0)
+            total_equity    += a._capital + a._position_eth * mark
             total_pnl       += a.total_pnl
             total_errors    += a.errors
 
@@ -217,6 +253,7 @@ class SwarmOrchestrator:
             "by_status":       by_status,
             "by_strategy":     by_strategy,
             "total_capital_usd": round(total_capital, 2),
+            "total_equity_usd":  round(total_equity, 2),
             "total_pnl_usd":     round(total_pnl, 2),
             "total_errors":      total_errors,
             "uptime_s":          round(time.time() - self._started, 1),
