@@ -49,9 +49,10 @@ def __getattr__(name: str):
     if name in _module_map:
         mod_path, attr = _module_map[name]
         import importlib
-        try:
-            mod = importlib.import_module(mod_path)
-            return getattr(mod, attr)
-        except (ImportError, ModuleNotFoundError):
-            return None
+        # Import errors propagate: returning None here would let callers
+        # silently run with a missing model instead of failing loudly.
+        mod = importlib.import_module(mod_path)
+        value = getattr(mod, attr)
+        globals()[name] = value          # cache for subsequent lookups
+        return value
     raise AttributeError(f"module 'nexus_arb.math' has no attribute {name!r}")

@@ -7,12 +7,15 @@ Each agent independently monitors its assigned file for:
   1. Existence        — file was deleted
   2. Hash integrity   — unexpected modification (SHA-256)
   3. Syntax validity  — ast.parse() detects syntax errors instantly
-  4. Import health    — importlib can actually load the module (periodic)
+  4. Import health    — every unconditional import resolves (periodic,
+                        static: the file is never executed)
 
 Self-healing actions:
-  - Syntax error  → attempt git checkout to restore last-known-good version
+  - Syntax error  → only after it persists for two consecutive checks (an
+                    editor mid-save is not corruption): back up the broken
+                    file to .watchdog_backups/, then ``git checkout HEAD``
   - Missing file  → attempt git checkout
-  - Import error  → log + attempt importlib.invalidate_caches() + reload
+  - Import error  → importlib.invalidate_caches() + re-check
 """
 
 from __future__ import annotations
@@ -22,7 +25,9 @@ import hashlib
 import importlib
 import importlib.util
 import logging
+import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -60,40 +65,129 @@ def _syntax_ok(path: Path) -> tuple[bool, str]:
         return False, str(e)
 
 
+def _module_name(path: Path, repo_root: Path) -> Optional[str]:
+    rel = path.relative_to(repo_root)
+    parts = list(rel.with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts) if parts else None
+
+
+def _local_module_exists(base: Path, dotted: str) -> bool:
+    """True if ``dotted`` resolves to a module/package file under *base*."""
+    target = base.joinpath(*dotted.split(".")) if dotted else base
+    return (
+        target.with_suffix(".py").is_file()
+        or (target / "__init__.py").is_file()
+        or (target.is_dir() and dotted != "")        # namespace package
+        or any(target.parent.glob(target.name + ".*.so"))
+    )
+
+
+def _resolve_absolute(name: str, repo_root: Path) -> Optional[str]:
+    """
+    Check that absolute import *name* is resolvable WITHOUT executing it.
+
+    Only the top-level name is looked up with ``find_spec`` (which never
+    executes module code for a top-level name); dotted sub-modules of
+    repo-local packages are then checked on the filesystem.  Returns an
+    error string, or None when resolvable.
+    """
+    top, _, rest = name.partition(".")
+    if top in sys.modules:
+        mod = sys.modules[top]
+        locs = list(getattr(mod, "__path__", []) or [])
+    else:
+        try:
+            spec = importlib.util.find_spec(top)
+        except (ImportError, ValueError) as exc:
+            return f"{name}: {exc}"
+        if spec is None:
+            return f"No module named {top!r}"
+        locs = list(spec.submodule_search_locations or [])
+    if not rest:
+        return None
+    # Sub-module of a repo-local package → verify on disk.
+    root = repo_root.resolve()
+    for loc in locs:
+        loc_path = Path(loc).resolve()
+        if loc_path == root or root in loc_path.parents:
+            if _local_module_exists(loc_path, rest):
+                return None
+            return f"No module named {name!r}"
+    return None   # third-party sub-module: top-level presence is enough
+
+
 def _import_ok(path: Path, repo_root: Path) -> tuple[bool, str]:
     """
-    Try to import the module corresponding to *path* via importlib.
-    Returns (True, "") on success or (False, error) on failure.
+    Statically verify that the module's unconditional imports resolve.
 
-    Catches BaseException (not just Exception) to prevent SystemExit,
-    KeyboardInterrupt, and other BaseException subclasses from crashing
-    the event loop.  Scripts that call setup() or sys.exit() at module
-    level will be caught here instead of propagating.
+    The file is NEVER executed: running arbitrary repository scripts every
+    few cycles (wallet generators, trading bots, setup scripts) from a
+    watchdog would be unsafe.  Instead the AST is parsed and every
+    ``import`` / ``from … import`` statement at module top level (imports
+    inside ``try`` / ``if`` blocks are treated as optional) is resolved:
+
+      * absolute imports via ``importlib.util.find_spec`` on the top-level
+        name plus an on-disk check for repo-local sub-modules;
+      * relative imports against the file's package directory.
+
+    Returns (True, "") when every import resolves, else (False, reason).
     """
-    # Never try to exec_module on setup/build scripts — they run code at
-    # module level (setup(), sys.exit()) which is unsafe to import.
-    name = path.name.lower()
-    if name.startswith("setup_") or name.startswith("build"):
-        return True, ""  # skip — syntax check already covers these
     try:
-        # Derive dotted module name from path relative to repo_root
-        rel = path.relative_to(repo_root)
-        parts = list(rel.with_suffix("").parts)
-        if parts[-1] == "__init__":
-            parts = parts[:-1]
-        if not parts:
-            return True, ""   # top-level __init__ edge case
-        module_name = ".".join(parts)
+        source = path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(source, filename=str(path))
+    except SyntaxError as e:
+        return False, f"SyntaxError at line {e.lineno}: {e.msg}"
+    except OSError as e:
+        return False, f"unreadable: {e}"
 
-        spec = importlib.util.spec_from_file_location(module_name, str(path))
-        if spec is None:
-            return False, "importlib.util.spec_from_file_location returned None"
+    try:
+        repo_root = repo_root.resolve()
+        path = path.resolve()
+        module_name = _module_name(path, repo_root)
+        problems: list[str] = []
 
-        mod = importlib.util.module_from_spec(spec)
-        # Execute in a throwaway namespace — don't pollute sys.modules
-        spec.loader.exec_module(mod)    # type: ignore[union-attr]
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    err = _resolve_absolute(alias.name, repo_root)
+                    if err:
+                        problems.append(err)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0:
+                    if node.module == "__future__":
+                        continue
+                    err = _resolve_absolute(node.module or "", repo_root)
+                    if err:
+                        problems.append(err)
+                    continue
+                # Relative import: anchor = this file's package directory.
+                base = path.parent
+                for _ in range(node.level - 1):
+                    base = base.parent
+                if module_name is None or (base != repo_root and repo_root not in base.parents):
+                    problems.append(f"relative import beyond package: line {node.lineno}")
+                    continue
+                if node.module:
+                    if not _local_module_exists(base, node.module):
+                        problems.append(f"No module named {'.' * node.level + node.module!r}")
+                else:
+                    # ``from . import x`` — x may be a sub-module or a name in
+                    # the package __init__; accept either.
+                    init_src = base / "__init__.py"
+                    for alias in node.names:
+                        if _local_module_exists(base, alias.name):
+                            continue
+                        if init_src.is_file() and alias.name in init_src.read_text(
+                            encoding="utf-8", errors="replace"
+                        ):
+                            continue
+                        problems.append(f"cannot import {alias.name!r} from package {base.name!r}")
+        if problems:
+            return False, "; ".join(problems[:5])
         return True, ""
-    except BaseException as e:
+    except Exception as e:
         return False, f"{type(e).__name__}: {e}"
 
 
@@ -125,6 +219,8 @@ class FileAgent(WatchdogAgent):
         self._baseline_hash: Optional[str] = None
         self._baseline_time: float         = 0.0
         self._hash_established             = False
+        # Consecutive checks that saw a syntax error (debounces mid-save).
+        self._syntax_streak: int           = 0
 
     # ── Check ─────────────────────────────────────────────────────────────────
 
@@ -168,12 +264,16 @@ class FileAgent(WatchdogAgent):
         # ── 3. Syntax check ───────────────────────────────────────────────────
         ok, err = _syntax_ok(self.path)
         if not ok:
+            self._syntax_streak += 1
+            # First sighting is a WARNING (could be an editor mid-save); only
+            # a persistent error is CRITICAL and triggers the git restore.
             return self._make_event(
                 EventType.FILE_SYNTAX_ERROR,
-                EventSeverity.CRITICAL,
+                EventSeverity.CRITICAL if self._syntax_streak >= 2 else EventSeverity.WARNING,
                 err,
-                details={"hash": current_hash},
+                details={"hash": current_hash, "streak": self._syntax_streak},
             )
+        self._syntax_streak = 0
 
         # ── 4. Hash change detection ──────────────────────────────────────────
         if current_hash != self._baseline_hash:
@@ -218,6 +318,17 @@ class FileAgent(WatchdogAgent):
         """Attempt `git checkout HEAD -- <file>` to restore the last committed version."""
         try:
             rel = str(self.path.relative_to(self.repo_root))
+            # Never destroy work: keep a copy of the current (broken) file.
+            if self.path.exists():
+                backup_dir = self.repo_root / ".watchdog_backups"
+                backup = backup_dir / f"{rel.replace('/', '__')}.{int(time.time())}.bak"
+                try:
+                    backup_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(self.path, backup)
+                    self.log.warning("Backed up %s to %s before restore", rel, backup)
+                except OSError as exc:
+                    self.log.error("Backup of %s failed (%s) — NOT restoring", rel, exc)
+                    return False
             result = subprocess.run(
                 ["git", "checkout", "HEAD", "--", rel],
                 cwd=str(self.repo_root),
@@ -225,6 +336,7 @@ class FileAgent(WatchdogAgent):
             )
             if result.returncode == 0:
                 self._hash_established = False   # re-baseline on next check
+                self._syntax_streak = 0
                 self.log.warning("Restored %s via git checkout", rel)
                 return True
             self.log.error("git restore failed: %s", result.stderr.strip())

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-DarcelKing-Proprietary
 // Copyright (c) 2026 Darcel King. All Rights Reserved.
-pragma solidity ^0.8.20;
+pragma solidity >=0.8.20 <0.10.0;
 
 // ── Aave V3 Interfaces ────────────────────────────────────────────────────────
 
@@ -204,6 +204,7 @@ contract FlashLoanArbitrage is IFlashLoanSimpleReceiver, ReentrancyGuard {
     // ── Constructor ───────────────────────────────────────────────────────────
 
     constructor(address _pool, uint256 _minProfitWei) {
+        require(_pool != address(0), "FLA: zero pool");
         owner        = msg.sender;
         pool         = _pool;
         minProfitWei = _minProfitWei;

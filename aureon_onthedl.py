@@ -1,21 +1,34 @@
 """
 aureon_onthedl.py — Multi-chain OnTheDL agent server.
 
-Manages Ethereum, BSC, and optionally Solana wallets through a FastAPI
-interface with background worker tasks for monitoring and blockchain queries.
+Agents of five kinds run tasks through a FastAPI interface backed by
+async background workers:
+
+  monitor      — host CPU / memory / disk usage (psutil)
+  file_manager — list files inside the project directory (no traversal)
+  blockchain   — new wallets and balance queries (shared with
+                 blockchain_aureon.blockchain_task: Ethereum, BSC, Solana)
+  executor     — fetch a public http(s) URL (SSRF-guarded)
+  analyzer     — basic text statistics
+
+POST /tasks returns a task_id; GET /tasks/{task_id} returns the result once.
+Private keys from new_wallet are never logged or retained server-side.
 """
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import os
-import uuid
+import re
+import socket
 from contextlib import asynccontextmanager
-from pathlib import Path
 from datetime import datetime
-from typing import Dict, Any
 from enum import Enum
+from pathlib import Path
+from typing import Any, Dict, List
+from urllib.parse import urlparse
 
 logger = logging.getLogger("aureon.onthedl")
 
@@ -29,26 +42,20 @@ try:
 except ImportError:
     _PSUTIL = False
 
-try:
-    from solders.keypair import Keypair
-    # pyrefly: ignore [missing-import]
-    from solana.rpc.api import Client as SolanaClient
-    _SOLANA = True
-except ImportError:
-    _SOLANA = False
-
 import httpx
-from web3 import Web3
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
+
+import blockchain_aureon
+from blockchain_aureon import Agent, TaskRequest, blockchain_task
 
 # ---------------- CONFIG ----------------
 DATA_DIR = Path.home() / ".aureon_onthedl"
 DATA_DIR.mkdir(exist_ok=True)
 
-SOLANA_RPC = os.getenv("SOLANA_RPC", "https://api.mainnet-beta.solana.com")
-ETH_RPC = os.getenv("RPC_URL") or os.getenv("ETH_RPC")
-BSC_RPC = os.getenv("BSC_RPC", "https://bsc-dataseed.binance.org/")
+PROJECT_DIR = Path(__file__).resolve().parent
+FETCH_MAX_BYTES = int(os.getenv("ONTHEDL_FETCH_MAX_BYTES", str(5 * 1024 * 1024)))
+
 
 # ---------------- AGENT SYSTEM ----------------
 class AgentType(str, Enum):
@@ -58,192 +65,170 @@ class AgentType(str, Enum):
     EXECUTOR = "executor"
     ANALYZER = "analyzer"
 
-class AgentStatus(str, Enum):
-    IDLE = "idle"
-    RUNNING = "running"
 
 class AgentConfig(BaseModel):
     name: str
     agent_type: AgentType
 
-class TaskRequest(BaseModel):
-    agent_id: str
-    task_type: str
-    payload: Dict[str, Any] = {}
 
-class Agent:
-    def __init__(self, name: str, agent_type: AgentType) -> None:
-        self.id = str(uuid.uuid4())[:8]
-        self.name = name
-        self.type = agent_type
-        self.status = AgentStatus.IDLE
-        self.created = datetime.now()
+class Orchestrator(blockchain_aureon.Orchestrator):
+    """Same queue / result store as blockchain_aureon, more agent kinds."""
 
-class Orchestrator:
-    def __init__(self) -> None:
-        self.agents: Dict[str, Agent] = {}
-        self.task_queue: asyncio.Queue[TaskRequest] = asyncio.Queue()
+    async def dispatch(self, agent: Agent, task: TaskRequest) -> Dict[str, Any]:
+        t = agent.type
+        if t == AgentType.MONITOR:
+            return await asyncio.to_thread(monitor_system)
+        if t == AgentType.FILE_MANAGER:
+            return await asyncio.to_thread(file_manager, task.payload)
+        if t == AgentType.BLOCKCHAIN:
+            return await blockchain_task(task.payload)
+        if t == AgentType.EXECUTOR:
+            return await fetch_url(str(task.payload.get("url", "")))
+        if t == AgentType.ANALYZER:
+            return analyze_text(str(task.payload.get("text", "")))
+        return {"error": f"agent type {getattr(t, 'value', t)} has no task handler"}
 
-    async def worker(self) -> None:
-        while True:
-            task = await self.task_queue.get()
-            await self.execute_task(task)
-            self.task_queue.task_done()
-
-    def create_agent(self, config: AgentConfig) -> Agent:
-        agent = Agent(config.name, config.agent_type)
-        self.agents[agent.id] = agent
-        return agent
-
-    async def execute_task(self, task: TaskRequest) -> None:
-        agent = self.agents.get(task.agent_id)
-        if not agent:
-            logger.warning("Agent not found: %s", task.agent_id)
-            return
-
-        agent.status = AgentStatus.RUNNING
-        try:
-            if agent.type == AgentType.MONITOR:
-                result = monitor_system()
-            elif agent.type == AgentType.FILE_MANAGER:
-                result = file_manager(task)
-            elif agent.type == AgentType.BLOCKCHAIN:
-                result = await blockchain_task(task.payload)
-            elif agent.type == AgentType.EXECUTOR:
-                result = await fetch_url(task.payload.get("url", ""))
-            elif agent.type == AgentType.ANALYZER:
-                result = analyze_text(task.payload.get("text", ""))
-            else:
-                result = {"status": "unknown"}
-            logger.info("Task result: %s", result)
-        except Exception as exc:
-            logger.error("Task error: %s", exc)
-        agent.status = AgentStatus.IDLE
 
 # ---------------- SYSTEM FUNCTIONS ----------------
 def monitor_system() -> Dict[str, Any]:
     if not _PSUTIL:
         return {"error": "psutil not available", "timestamp": datetime.now().isoformat()}
+    vm = psutil.virtual_memory()
+    disk = psutil.disk_usage(str(PROJECT_DIR))
     return {
-        "cpu_percent": psutil.cpu_percent(),
-        "memory_percent": psutil.virtual_memory().percent,
+        "cpu_percent": psutil.cpu_percent(interval=0.5),
+        "memory_percent": vm.percent,
+        "memory_available_mb": round(vm.available / 1024 / 1024, 1),
+        "disk_percent": disk.percent,
         "timestamp": datetime.now().isoformat(),
     }
 
-def file_manager(task: TaskRequest) -> Dict[str, Any] | list[str]:
-    action = task.payload.get("action")
-    if action == "list":
-        path = task.payload.get("path", ".")
-        # Restrict to project directory — prevent path traversal
-        base = Path(__file__).resolve().parent
-        target = (base / path).resolve()
-        if not str(target).startswith(str(base)):
-            return {"error": "access denied — path outside project directory"}
-        return [str(p) for p in target.glob("*")]
-    return {"status": "unknown"}
+
+def file_manager(payload: Dict[str, Any], base: Path = PROJECT_DIR) -> Dict[str, Any]:
+    action = payload.get("action")
+    if action != "list":
+        return {"error": f"unsupported file_manager action {action!r} (supported: list)"}
+    base = base.resolve()
+    target = (base / str(payload.get("path", "."))).resolve()
+    # Path.is_relative_to — a plain startswith() would accept /proj-evil for /proj
+    if target != base and not target.is_relative_to(base):
+        return {"error": "access denied — path outside project directory"}
+    if not target.is_dir():
+        return {"error": "not a directory"}
+    entries = sorted(str(p.relative_to(base)) for p in target.iterdir())
+    return {"path": str(target.relative_to(base)) or ".", "entries": entries}
+
+
+def _is_public_ip(ip: ipaddress._BaseAddress) -> bool:
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+                or ip.is_reserved or ip.is_unspecified)
+
+
+async def _resolve_all(host: str, port: int) -> List[ipaddress._BaseAddress]:
+    infos = await asyncio.to_thread(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM)
+    return [ipaddress.ip_address(info[4][0].split("%", 1)[0]) for info in infos]
+
 
 async def fetch_url(url: str) -> Dict[str, Any]:
-    """Fetch a URL with SSRF protection — blocks private/internal IPs."""
-    import ipaddress
-    from urllib.parse import urlparse
-    import socket as _socket
+    """
+    Fetch a public http(s) URL. Every address the host resolves to must be
+    public (blocks loopback / RFC1918 / link-local / metadata endpoints),
+    redirects are not followed, and the body is capped at FETCH_MAX_BYTES.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return {"error": "only http/https URLs allowed"}
+    host = parsed.hostname
+    if not host:
+        return {"error": "invalid URL"}
     try:
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https"):
-            return {"error": "only http/https URLs allowed"}
-        hostname = parsed.hostname
-        if not hostname:
-            return {"error": "invalid URL"}
-        try:
-            ip = ipaddress.ip_address(_socket.gethostbyname(hostname))
-            if ip.is_private or ip.is_loopback or ip.is_link_local:
-                return {"error": "access to private/internal URLs denied"}
-        except _socket.gaierror:
-            return {"error": "could not resolve hostname"}
+        addrs = await _resolve_all(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+    except (socket.gaierror, ValueError):
+        return {"error": "could not resolve hostname"}
+    if not addrs or not all(_is_public_ip(a) for a in addrs):
+        return {"error": "access to private/internal URLs denied"}
+    try:
         async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
-            r = await client.get(url)
-        return {"status": r.status_code, "size": len(r.text)}
-    except Exception as e:
-        return {"error": str(e)}
+            async with client.stream("GET", url) as r:
+                size = 0
+                async for chunk in r.aiter_bytes():
+                    size += len(chunk)
+                    if size > FETCH_MAX_BYTES:
+                        return {"status": r.status_code, "error": "response exceeds size cap",
+                                "size_bytes": size}
+                return {"status": r.status_code, "size_bytes": size,
+                        "content_type": r.headers.get("content-type")}
+    except httpx.HTTPError as exc:
+        return {"error": f"fetch failed: {exc}"}
+
+
+_SENTENCE_RE = re.compile(r"[.!?]+(?:\s|$)")
+
 
 def analyze_text(text: str) -> Dict[str, Any]:
-    return {"analysis": f"Text length: {len(text)}"}
+    """Deterministic text statistics."""
+    words = re.findall(r"\b\w+\b", text)
+    return {
+        "chars": len(text),
+        "words": len(words),
+        "lines": text.count("\n") + 1 if text else 0,
+        "sentences": len(_SENTENCE_RE.findall(text)) if text.strip() else 0,
+        "unique_words": len({w.lower() for w in words}),
+        "avg_word_len": round(sum(map(len, words)) / len(words), 2) if words else 0.0,
+    }
 
-# ---------------- BLOCKCHAIN MODULE ----------------
-solana_client = SolanaClient(SOLANA_RPC) if _SOLANA else None
-eth_client = Web3(Web3.HTTPProvider(ETH_RPC)) if ETH_RPC else None
-bsc_client = Web3(Web3.HTTPProvider(BSC_RPC))
-
-wallets: Dict[str, dict] = {"solana": {}, "ethereum": {}, "bsc": {}}
-
-async def blockchain_task(payload: Dict[str, Any]) -> Dict[str, Any]:
-    command = payload.get("command")
-    chain = payload.get("chain", "").lower()
-
-    if command == "new_wallet":
-        if chain == "solana":
-            if not _SOLANA:
-                return {"error": "solana/solders not installed"}
-            kp = Keypair()
-            wallets["solana"][str(kp.pubkey())] = kp.to_bytes().hex()
-            return {"address": str(kp.pubkey()), "private_key_hex": kp.to_bytes().hex()}
-        elif chain in ("ethereum", "bsc"):
-            w3 = eth_client if chain == "ethereum" else bsc_client
-            if w3 is None:
-                return {"error": f"RPC not configured for {chain}"}
-            acct = w3.eth.account.create()
-            wallets[chain][acct.address] = acct.key.hex()
-            return {"address": acct.address, "private_key_hex": acct.key.hex()}
-
-    elif command == "check_balance":
-        address = payload.get("address")
-        if chain == "solana":
-            if not _SOLANA or solana_client is None:
-                return {"error": "solana not available"}
-            res = solana_client.get_balance(address)
-            return {"address": address, "balance_lamports": res.value}
-        elif chain in ("ethereum", "bsc"):
-            w3 = eth_client if chain == "ethereum" else bsc_client
-            if w3 is None:
-                return {"error": f"RPC not configured for {chain}"}
-            balance = w3.eth.get_balance(address)
-            return {
-                "address": address,
-                "balance_wei": balance,
-                "balance_eth": float(w3.from_wei(balance, "ether")),
-            }
-
-    return {"status": "unknown command or chain"}
 
 # ---------------- FASTAPI ----------------
 orchestrator = Orchestrator()
+_worker_tasks: list[asyncio.Task] = []
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     for _ in range(3):
-        asyncio.create_task(orchestrator.worker())
+        _worker_tasks.append(asyncio.create_task(orchestrator.worker()))
     yield
+    for t in _worker_tasks:
+        t.cancel()
+    await asyncio.gather(*_worker_tasks, return_exceptions=True)
+    _worker_tasks.clear()
 
 
 app = FastAPI(title="Aureon + OnTheDL System", lifespan=lifespan)
 
 
 @app.get("/")
-def root() -> Dict[str, str]:
-    return {"status": "running"}
+def root() -> Dict[str, Any]:
+    return {"status": "running", "agents": len(orchestrator.agents),
+            "queued": orchestrator.task_queue.qsize()}
+
 
 @app.post("/agents")
 def create_agent(config: AgentConfig) -> Dict[str, str]:
     agent = orchestrator.create_agent(config)
-    return {"agent_id": agent.id, "name": agent.name, "type": agent.type}
+    return {"agent_id": agent.id, "name": agent.name, "type": agent.type.value}
+
 
 @app.post("/tasks")
-async def add_task(task: TaskRequest) -> Dict[str, bool]:
-    await orchestrator.task_queue.put(task)
-    return {"queued": True}
+async def add_task(task: TaskRequest) -> Dict[str, Any]:
+    if task.agent_id not in orchestrator.agents:
+        raise HTTPException(status_code=404, detail=f"agent not found: {task.agent_id}")
+    task_id = await orchestrator.submit(task)
+    return {"queued": True, "task_id": task_id}
+
+
+@app.get("/tasks/{task_id}")
+def get_task(task_id: str) -> Dict[str, Any]:
+    rec = orchestrator.pop_result(task_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="unknown or already-collected task id")
+    return {"task_id": task_id, **rec}
+
 
 # ---------------- MAIN ----------------
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8010)
+    # Loopback by default: unauthenticated API that can mint wallets and
+    # fetch URLs. Port 8012 so it does not collide with main.py on 8010.
+    uvicorn.run(app, host=os.getenv("ONTHEDL_API_HOST", "127.0.0.1"),
+                port=int(os.getenv("ONTHEDL_API_PORT", "8012")))

@@ -262,6 +262,11 @@ def chainlink_eth_usd(
             "set CHAINLINK_ETH_USD_FEED to the aggregator proxy address."
         )
     try:
+        try:
+            from web3 import Web3
+            feed = Web3.to_checksum_address(feed)
+        except ImportError:
+            pass
         agg = w3.eth.contract(address=feed, abi=_AGGREGATOR_V3_ABI)
         decimals = agg.functions.decimals().call()
         round_data = agg.functions.latestRoundData().call()
@@ -298,3 +303,16 @@ def live_eth_usd(w3: Any = None) -> float:
     except Exception as exc:
         errors.append(f"CoinGecko: {exc}")
     raise ChainDataUnavailable("ETH/USD unavailable — " + "; ".join(errors))
+
+
+def require_live_eth_usd(w3: Any = None) -> float:
+    """
+    live_eth_usd() for launcher scripts: on failure exit with a clear message
+    instead of continuing with a made-up price.
+    """
+    try:
+        price = live_eth_usd(w3)
+    except ChainDataUnavailable as exc:
+        raise SystemExit(f"ERROR: {exc} — refusing to start with a guessed ETH price.")
+    print(f"[price] ETH/USD = {price:,.2f} (live)")
+    return price

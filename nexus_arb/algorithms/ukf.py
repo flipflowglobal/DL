@@ -158,8 +158,12 @@ class UnscentedKalmanFilter:
 
     def initialize(self, price: float, velocity: float = 0.0) -> None:
         """Manually set initial state (optional — auto-initialized on first update)."""
-        self._x = np.array([price, velocity])
-        self._P = np.diag([25.0, 0.1])   # 5 USD / 0.316 vel uncertainty
+        self._x = np.array([price, velocity], dtype=float)
+        # Price uncertainty = one observation's noise (the first state comes
+        # from a single quote); velocity uncertainty = one step of velocity
+        # process noise plus the price noise spread over one dt.
+        q_v = float(self.Q[1, 1])
+        self._P = np.diag([float(self.R), q_v + 2.0 * float(self.R) / (self.dt ** 2)])
 
     def update(self, z: float) -> UKFState:
         """

@@ -50,14 +50,21 @@ EXTENSIONS: list = []
 # Directories whose stale compiled artifacts must be cleaned so they don't
 # shadow the maintained pure-Python modules of the same name.
 _STALE_SO_GLOBS = [
-    "engine/*.so",
-    "engine/strategies/*.so",
+    # Only the modules that once had hand-written .pyx ports — other compiled
+    # extensions that may legitimately live under engine/ are left alone.
+    "engine/portfolio.*.so",
+    "engine/portfolio.so",
+    "engine/risk_manager.*.so",
+    "engine/risk_manager.so",
+    "engine/strategies/mean_reversion.*.so",
+    "engine/strategies/mean_reversion.so",
     # Cython by-products from older builds
     "engine/portfolio.c",
     "engine/risk_manager.c",
     "engine/strategies/mean_reversion.c",
-    "engine/*.html",
-    "engine/strategies/*.html",
+    "engine/portfolio.html",
+    "engine/risk_manager.html",
+    "engine/strategies/mean_reversion.html",
 ]
 
 

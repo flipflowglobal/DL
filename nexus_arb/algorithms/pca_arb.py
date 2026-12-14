@@ -12,17 +12,19 @@ For a universe of n assets with return matrix R ∈ R^{T×n}:
 The first k PCs capture systematic risk; the residual is idiosyncratic:
   ε_t = R_t - V_k·(V_kᵀ·R_t)    (residual after removing k factors)
 
-Trading signal: each asset's residual ε_i is approximately mean-reverting.
-  z_i = (ε_i - μ_i) / σ_i       (standardised residual)
-  Long assets where z < -z_thresh (underperformed factors)
-  Short assets where z > +z_thresh
+Trading signal (Avellaneda & Lee 2010 s-score): the *cumulative* residual
+X_i(t) = Σ_{τ≤t} ε_i(τ) is modelled as mean-reverting.
+  z_i = (X_i(T) - mean_t X_i) / std_t X_i   (standardised cumulative residual)
+  Long assets where z < -z_entry (underperformed factors)
+  Short assets where z > +z_entry
 
 Risk controls:
   - Dollar-neutral: long positions offset short positions
   - Sector-neutral: balance exposures within sectors
   - Volatility-scaled sizing: |w_i| = 1/σ_i (inverse-vol)
 
-Online update: incremental SVD using rank-1 updates (Brand 2006 approximation).
+Online update: the SVD is recomputed on the rolling ``window`` of returns
+at every new price vector (exact, O(T·n²)).
 """
 from __future__ import annotations
 
@@ -74,12 +76,16 @@ class PCAArbitrage:
         """
         Feed new price vector (n_assets,); returns signal or None.
         """
-        prices = np.asarray(prices, dtype=float)
+        prices = np.asarray(prices, dtype=float).ravel()
+        if not np.all(np.isfinite(prices)) or np.any(prices <= 0):
+            raise ValueError("PCAArbitrage.update_prices: prices must be finite and positive")
+        if self._prices is not None and prices.shape[0] != self._prices.shape[1]:
+            raise ValueError("PCAArbitrage.update_prices: asset count changed")
         if self._prices is None:
             self._prices = prices[None, :]
             return None
 
-        r = np.log(prices / (self._prices[-1] + 1e-12))
+        r = np.log(prices / self._prices[-1])
         if self._returns is None:
             self._returns = r[None, :]
         else:
@@ -110,24 +116,23 @@ class PCAArbitrage:
             return self._zero_signal(n_assets)
 
         V_k = Vt[:k].T    # n_assets × k
-        explained = float((s[:k]**2).sum() / (s**2).sum() + 1e-12)
+        explained = float((s[:k]**2).sum() / max(float((s**2).sum()), 1e-300))
 
         # Residuals (idiosyncratic)
         factor_returns = Rc @ V_k       # T × k
         reconstruction = factor_returns @ V_k.T    # T × n
         residuals = Rc - reconstruction            # T × n
 
-        # Standardise residual of most recent period
-        eps_mu  = residuals.mean(axis=0)
-        eps_std = residuals.std(axis=0) + 1e-8
-        z = (residuals[-1] - eps_mu) / eps_std
+        # s-score: standardised cumulative residual at the last period
+        X = np.cumsum(residuals, axis=0)
+        X_mu = X.mean(axis=0)
+        X_std = X.std(axis=0) + 1e-12
+        z = (X[-1] - X_mu) / X_std
 
-        # Dollar-neutral inverse-vol weights
-        vols = eps_std
-        raw_weights = -z / (vols + 1e-8)   # short overperformers, long underperformers
-        # Dollar-neutral: zero out small signals
-        mask = np.abs(z) < 0.5
-        raw_weights[mask] = 0.0
+        # Inverse residual-vol sizing, only for |z| ≥ z_entry
+        vols = residuals.std(axis=0) + 1e-12
+        raw_weights = -z / vols            # short overperformers, long underperformers
+        raw_weights[np.abs(z) < self.z_entry] = 0.0
         long_w  = np.where(raw_weights > 0, raw_weights, 0)
         short_w = np.where(raw_weights < 0, raw_weights, 0)
         long_sum  = long_w.sum()
@@ -156,12 +161,18 @@ class PCAArbitrage:
         Fit and generate signal from a full price matrix (T+1 × n_assets).
         Rows = time, columns = assets.
         """
-        R = np.diff(np.log(price_matrix + 1e-12), axis=0)
+        P = np.asarray(price_matrix, dtype=float)
+        if np.any(P <= 0):
+            raise ValueError("price_matrix must be strictly positive")
+        R = np.diff(np.log(P), axis=0)
         return self._compute_signal(R)
 
     def factor_exposure(self, price_matrix: np.ndarray) -> np.ndarray:
         """Return factor loading matrix V_k (n_assets × k)."""
-        R  = np.diff(np.log(price_matrix + 1e-12), axis=0)
+        P  = np.asarray(price_matrix, dtype=float)
+        if np.any(P <= 0):
+            raise ValueError("price_matrix must be strictly positive")
+        R  = np.diff(np.log(P), axis=0)
         Rc = R - R.mean(axis=0)
         k  = min(self.k, Rc.shape[1] - 1)
         _, _, Vt = np.linalg.svd(Rc, full_matrices=False)

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-pragma solidity ^0.8.20;
+pragma solidity >=0.8.20 <0.10.0;
 
 interface IBalancerVault {
     enum SwapKind { GIVEN_IN, GIVEN_OUT }

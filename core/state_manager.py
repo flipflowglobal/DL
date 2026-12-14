@@ -99,16 +99,20 @@ class StateManager:
         self._initialized = True
         logger.info("StateManager initialised — db=%s", self.db_path)
 
-    async def snapshot(self) -> Dict[str, Any]:
+    async def snapshot(self, state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
         Capture and persist the current system state.
+
+        ``state`` may be supplied by a caller that gathered it elsewhere (e.g.
+        the kernel, which reads agents from the API process over HTTP);
+        otherwise the in-process agent registry is captured.
 
         Returns the snapshot metadata (timestamp, agent_count, checksum).
         """
         await self.init_db()
 
         # ── Gather state ──────────────────────────────────────────────────────
-        state = self._gather_state()
+        state = dict(state) if state is not None else self._gather_state()
         ts = datetime.now(timezone.utc).isoformat()
         state["timestamp"] = ts
 
@@ -179,15 +183,15 @@ class StateManager:
         """
         Recover trading agents from the latest snapshot.
 
-        Creates new agents in the registry with the saved configs.
-        Returns the number of agents recovered.
+        Snapshots that carry full per-agent ``agent_snapshots`` (config +
+        paper account state, private keys redacted) are restored through
+        ``AgentRegistry.restore_snapshot``; older snapshots that only hold
+        the summary list fall back to recreating agents from their config.
+        Agents whose id is already registered are skipped, so calling this
+        twice never duplicates agents.  Returns the number of agents recovered.
         """
         state = await self.recover()
         if not state:
-            return 0
-
-        agents_data = state.get("agents", [])
-        if not agents_data:
             return 0
 
         from intelligence.trading_agent import (
@@ -198,8 +202,31 @@ class StateManager:
             registry,
         )
 
+        full = state.get("agent_snapshots") or []
+        if full:
+            recovered = 0
+            for snap in full:
+                if snap.get("id") and registry.get(snap["id"]) is not None:
+                    continue
+                try:
+                    registry.restore_snapshot(snap)
+                    recovered += 1
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to recover agent %s: %s",
+                        (snap.get("config") or {}).get("name", "?"), exc,
+                    )
+            logger.info("Recovered %d/%d agents from snapshot", recovered, len(full))
+            return recovered
+
+        agents_data = state.get("agents", [])
+        if not agents_data:
+            return 0
+
         recovered = 0
         for agent_info in agents_data:
+            if agent_info.get("agent_id") and registry.get(agent_info["agent_id"]) is not None:
+                continue
             try:
                 config = TradingAgentConfig(
                     name=agent_info.get("name", "Recovered"),
@@ -298,6 +325,11 @@ class StateManager:
                 if agent:
                     detailed.append(agent.performance())
             state["agent_performance"] = detailed
+            # Full restorable state (config + paper account, key redacted).
+            state["agent_snapshots"] = [
+                a.snapshot() for a in (registry.get(i.get("agent_id", "")) for i in agents_list)
+                if a is not None
+            ]
         except Exception as exc:
             logger.warning("Could not gather agent state: %s", exc)
 

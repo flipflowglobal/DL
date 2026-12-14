@@ -14,10 +14,17 @@ SIR (Sequential Importance Resampling) filter:
   2. Weight:    w_t^i ∝ p(y_t | x_t^i)
   3. Resample:  systematic resampling when ESS < N/2
 
-State vector: [price, velocity, volatility]  (3D)
-  price_{t+1} = price_t + velocity_t + N(0, vol_t)
-  velocity evolves with AR(1): v_{t+1} = κ·v_t + N(0, σ_v)
-  volatility: log(vol_{t+1}) = ρ·log(vol_t) + N(0, σ_ω)
+State vector: [price, velocity, log-volatility]  (3D)
+  price_{t+1} = price_t + velocity_t + N(0, (√Q_p · vol_t · price_t)²)
+  velocity (price units/step), AR(1): v_{t+1} = κ·v_t + N(0, (Q_v · price_t)²)
+  log-volatility AR(1):  log vol_{t+1} = ρ·log vol_t + N(0, Q_vol)
+  observation:  y_t = price_t + N(0, (R_obs · y_t)²)
+
+All price-dimensioned noise is *relative to the price level* (vol_t is a
+return volatility, R_obs a fractional quote error), so the filter works
+unchanged for any token price.  With absolute noise the defaults
+(R = 0.01) would assign zero likelihood to every particle for a $2000
+asset and the filter would degenerate.
 """
 from __future__ import annotations
 
@@ -44,10 +51,10 @@ class ParticleFilter:
     Parameters
     ----------
     n_particles  : number of particles (default 500)
-    Q_price      : process noise on price (default 0.01)
-    Q_vel        : process noise on velocity (default 0.001)
-    Q_vol        : process noise on log-volatility (default 0.05)
-    R_obs        : observation noise std (default 0.01)
+    Q_price      : price process-noise multiplier on vol_t (default 0.01 → √=0.1)
+    Q_vel        : velocity process-noise std as a fraction of price (default 0.001)
+    Q_vol        : process-noise variance of log-volatility (default 0.05)
+    R_obs        : observation noise std as a fraction of price (default 0.01)
     kappa        : AR(1) decay on velocity (default 0.95)
     rho          : AR(1) persistence of log-vol (default 0.97)
     seed         : random seed
@@ -80,7 +87,7 @@ class ParticleFilter:
     def _init_particles(self, price: float) -> None:
         P = np.empty((self.N, 3))
         P[:, 0] = self._rng.normal(price, 0.01 * price, self.N)   # price
-        P[:, 1] = self._rng.normal(0, 0.001, self.N)              # velocity
+        P[:, 1] = self._rng.normal(0, 0.001 * price, self.N)      # velocity
         P[:, 2] = self._rng.normal(math.log(0.02), 0.5, self.N)  # log-vol
         self._particles = P
         self._weights   = np.ones(self.N) / self.N
@@ -89,8 +96,9 @@ class ParticleFilter:
         P = self._particles
         lv = P[:, 2]
         vol = np.exp(lv)
-        noise_p   = self._rng.normal(0, np.sqrt(self.Q_p) * vol, self.N)
-        noise_v   = self._rng.normal(0, math.sqrt(self.Q_v), self.N)
+        level = np.abs(P[:, 0])
+        noise_p   = self._rng.normal(0, np.sqrt(self.Q_p) * vol * level, self.N)
+        noise_v   = self._rng.normal(0, self.Q_v * level, self.N)
         noise_vol = self._rng.normal(0, math.sqrt(self.Q_vol), self.N)
 
         P[:, 0] += P[:, 1] + noise_p
@@ -98,8 +106,9 @@ class ParticleFilter:
         P[:, 2]  = self.rho * P[:, 2] + noise_vol
 
     def _weight(self, observation: float) -> None:
+        sd = self.R * abs(observation)
         diff = observation - self._particles[:, 0]
-        log_w = -0.5 * (diff / self.R) ** 2 - math.log(self.R * math.sqrt(2 * math.pi))
+        log_w = -0.5 * (diff / sd) ** 2 - math.log(sd * math.sqrt(2 * math.pi))
         log_w -= log_w.max()
         w = np.exp(log_w) * self._weights
         total = w.sum()
@@ -122,6 +131,9 @@ class ParticleFilter:
 
     def update(self, price: float) -> ParticleState:
         """Feed new price observation; returns posterior state estimates."""
+        price = float(price)
+        if not math.isfinite(price) or price <= 0:
+            raise ValueError(f"ParticleFilter.update: invalid price {price!r}")
         if self._particles is None:
             self._init_particles(price)
             return self._summary(price)
@@ -149,15 +161,16 @@ class ParticleFilter:
         Returns arrays of length h.
         """
         if self._particles is None:
-            return np.zeros(h), np.zeros(h)
+            raise RuntimeError("ParticleFilter.predict: no observations yet — call update() first")
         P = self._particles.copy()
         w = self._weights
         means = []
         stds  = []
         for _ in range(h):
             vol = np.exp(P[:, 2])
-            P[:, 0] += P[:, 1] + self._rng.normal(0, np.sqrt(self.Q_p) * vol, self.N)
-            P[:, 1]  = self.kappa * P[:, 1] + self._rng.normal(0, math.sqrt(self.Q_v), self.N)
+            level = np.abs(P[:, 0])
+            P[:, 0] += P[:, 1] + self._rng.normal(0, np.sqrt(self.Q_p) * vol * level, self.N)
+            P[:, 1]  = self.kappa * P[:, 1] + self._rng.normal(0, self.Q_v * level, self.N)
             P[:, 2]  = self.rho * P[:, 2] + self._rng.normal(0, math.sqrt(self.Q_vol), self.N)
             mu  = float(w @ P[:, 0])
             std = float(np.sqrt(w @ (P[:, 0] - mu) ** 2))

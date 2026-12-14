@@ -9,39 +9,69 @@ Import anywhere you need run-time config:
 
 from __future__ import annotations
 
+import math
 import os
-from typing import Optional
+from typing import List, Optional
 
-from dotenv import load_dotenv
+# Was RPC_URL set in the real process environment (shell / systemd / docker)
+# before .env is loaded? Real environment always wins over .env.
+_RPC_URL_FROM_PROCESS_ENV = bool(os.environ.get("RPC_URL"))
 
-load_dotenv()
+try:
+    from dotenv import load_dotenv
+except ImportError:  # python-dotenv optional: plain environment still works
+    load_dotenv = None  # type: ignore[assignment]
 
-# Post-process .env to detect multiple RPC_URL entries and register them as fallbacks
+if load_dotenv is not None:
+    load_dotenv()
+
+
+def _parse_env_rpc_urls(env_path: str) -> List[str]:
+    """Return every distinct RPC_URL value in *env_path*, in file order."""
+    urls: List[str] = []
+    with open(env_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].lstrip()
+            if not line.startswith("RPC_URL="):
+                continue
+            val = line.split("=", 1)[1].strip()
+            if len(val) >= 2 and val[0] in ('"', "'") and val.endswith(val[0]):
+                val = val[1:-1]
+            elif " #" in val:  # strip trailing inline comment on unquoted value
+                val = val.split(" #", 1)[0].rstrip()
+            if val and val not in urls:
+                urls.append(val)
+    return urls
+
+
+# Post-process .env to detect multiple RPC_URL entries: the first one is the
+# primary endpoint, the rest are registered as RPC_FALLBACK_URLS. An RPC_URL
+# given in the real process environment stays primary and every .env entry
+# becomes a fallback.
 try:
     _env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
     if os.path.exists(_env_path):
-        with open(_env_path, "r", encoding="utf-8") as f:
-            _rpc_urls = []
-            for line in f:
-                line = line.strip()
-                # Skip comments or empty lines
-                if not line or line.startswith("#"):
-                    continue
-                if line.startswith("RPC_URL="):
-                    val = line.split("=", 1)[1].strip()
-                    if val.startswith(('"', "'")) and val.endswith(val[0]):
-                        val = val[1:-1]
-                    if val and val not in _rpc_urls:
-                        _rpc_urls.append(val)
-            if _rpc_urls:
+        _rpc_urls = _parse_env_rpc_urls(_env_path)
+        if _rpc_urls:
+            if _RPC_URL_FROM_PROCESS_ENV:
+                _primary = os.environ["RPC_URL"]
+                _extra = [u for u in _rpc_urls if u != _primary]
+            else:
                 os.environ["RPC_URL"] = _rpc_urls[0]
-                if len(_rpc_urls) > 1:
-                    existing_fallbacks = [u.strip() for u in os.getenv("RPC_FALLBACK_URLS", "").split(",") if u.strip()]
-                    for u in _rpc_urls[1:]:
-                        if u not in existing_fallbacks:
-                            existing_fallbacks.append(u)
-                    os.environ["RPC_FALLBACK_URLS"] = ",".join(existing_fallbacks)
-except Exception:
+                _extra = _rpc_urls[1:]
+            if _extra:
+                existing_fallbacks = [
+                    u.strip() for u in os.getenv("RPC_FALLBACK_URLS", "").split(",") if u.strip()
+                ]
+                for u in _extra:
+                    if u not in existing_fallbacks:
+                        existing_fallbacks.append(u)
+                os.environ["RPC_FALLBACK_URLS"] = ",".join(existing_fallbacks)
+except OSError:
     pass
 
 # Private keys that are publicly known (Hardhat/Anvil/Ganache default test
@@ -51,6 +81,14 @@ except Exception:
 _KNOWN_TEST_PRIVATE_KEYS = {
     "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",  # Hardhat #0
     "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",  # Hardhat #1
+    "5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",  # Hardhat #2
+    "7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6",  # Hardhat #3
+    "47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a",  # Hardhat #4
+    "8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba",  # Hardhat #5
+    "92db14e403b83dfe3df233f83dfa3a0d7096f21ca9b0d6d6b8d88b2b4ec1564e",  # Hardhat #6
+    "4bbbf85ce3377467afe5d46f804f221813b2bb87f24d81f60f1fcdbf7cbf4356",  # Hardhat #7
+    "dbda1821b80551c9d65939329250298aa3472ba22feea921c0cf5d620ea67b97",  # Hardhat #8
+    "2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d409c6",  # Hardhat #9
     "0000000000000000000000000000000000000000000000000000000000000001",
     "0" * 64,
     "f" * 64,
@@ -58,6 +96,9 @@ _KNOWN_TEST_PRIVATE_KEYS = {
 
 
 def is_placeholder_key(key: str) -> bool:
+    """True if *key* is a publicly-known test / placeholder private key."""
+    if not isinstance(key, str):
+        return False
     normalized = key.strip().lower().removeprefix("0x")
     return normalized in _KNOWN_TEST_PRIVATE_KEYS
 
@@ -68,9 +109,11 @@ def _safe_float(val: Optional[str], default: float) -> float:
     # Replace common typos like letter 'o' or 'O' with '0'
     cleaned = val.strip().lower().replace("o", "0")
     try:
-        return float(cleaned)
+        parsed = float(cleaned)
     except ValueError:
         return default
+    # nan / inf would silently disable every comparison-based limit
+    return parsed if math.isfinite(parsed) else default
 
 
 class _Config:

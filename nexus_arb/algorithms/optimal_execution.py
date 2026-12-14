@@ -5,23 +5,25 @@ nexus_arb.algorithms.optimal_execution — Almgren-Chriss optimal execution.
 
 Theory (Almgren & Chriss 2000)
 --------------------------------
-Liquidate X shares over N periods to minimise:
-  E[C] + λ·Var[C]   where λ = risk-aversion
+Liquidate X shares over N periods of length τ (T = Nτ) to minimise
+  E[C] + λ·Var[C]   where λ = risk-aversion (1 / currency)
 
-Temporary impact: g(v) = η·v           (linear, η = temporary impact factor)
-Permanent impact:  h(v) = γ·v          (linear, γ = permanent impact factor)
+Price dynamics (arithmetic, σ_abs = sigma · S0 in currency/√time):
+  S_k = S_{k-1} + σ_abs·√τ·ξ_k − γ·n_k            permanent impact
+  S̃_k = S_{k-1} − η·n_k/τ                         execution price (temporary)
 
-Optimal strategy (discrete): sell n_k shares in period k
-  n_k = 2 sinh(κ/2) / sinh(Nκ) · cosh(κ·(N-k+0.5)) · X₀
-  where κ solves: 2 sinh²(κ/2) = λ·σ²·τ / η  (τ = period length)
+Expected cost / variance of a schedule (holdings x_k after period k):
+  E[C]   = ½γX² + (η̃/τ)·Σ n_k²,   η̃ = η − γτ/2  (must be > 0)
+  Var[C] = σ_abs²·τ·Σ_{k=1..N} x_k²
+
+Optimal trajectory:
+  x_k = sinh(κ(T − t_k)) / sinh(κT) · X,   t_k = kτ
+  with  (2/τ²)(cosh(κτ) − 1) = λσ_abs²/η̃
+  ⇔  κτ = 2·asinh( ½·τ·σ_abs·√(λ/η̃) )   (closed form)
 
 Special cases:
   λ→0: TWAP (uniform liquidation)
   λ→∞: accelerated front-loading
-
-Extensions:
-  - VWAP target: volume-weighted scheduling
-  - Adaptive rebalancing: re-solve at each step given remaining inventory
 """
 from __future__ import annotations
 
@@ -33,9 +35,9 @@ from typing import List, Tuple
 @dataclass
 class ExecutionSchedule:
     trades:     List[float]   # shares to sell each period
-    prices:     List[float]   # expected price per period
-    total_cost: float
-    variance:   float
+    prices:     List[float]   # expected execution price per period
+    total_cost: float         # expected implementation shortfall vs S0
+    variance:   float         # variance of the shortfall
     is_twap:    bool = False
 
 
@@ -47,9 +49,9 @@ class AlmgrenChriss:
     ----------
     X0        : initial position (shares to liquidate)
     N         : number of trading periods
-    sigma     : price volatility per period (e.g., 0.01 = 1% per period)
-    eta       : temporary impact coefficient  (cost = η × trade_rate²)
-    gamma     : permanent impact coefficient  (cost = γ × cumulative_trade)
+    sigma     : relative price volatility per unit time (0.01 = 1 %·S0 per √time)
+    eta       : temporary impact coefficient  (S̃ = S − η·n/τ)
+    gamma     : permanent impact coefficient  (S drops γ per share sold)
     lam       : risk-aversion λ (0 = pure TWAP, large = front-load)
     tau       : duration of each period (default 1.0)
     """
@@ -64,6 +66,10 @@ class AlmgrenChriss:
         lam:   float = 1e-6,
         tau:   float = 1.0,
     ) -> None:
+        if N < 1:
+            raise ValueError("N must be >= 1")
+        if tau <= 0 or eta <= 0 or gamma < 0 or lam < 0 or sigma < 0:
+            raise ValueError("require tau>0, eta>0, gamma>=0, lam>=0, sigma>=0")
         self.X0    = X0
         self.N     = N
         self.sigma = sigma
@@ -72,21 +78,22 @@ class AlmgrenChriss:
         self.lam   = lam
         self.tau   = tau
 
-    def _kappa(self) -> float:
-        """Solve 2·sinh²(κ/2) = λ·σ²·τ/η for κ."""
-        rhs = self.lam * self.sigma**2 * self.tau / (self.eta + 1e-30)
-        # Approximate: 2sinh²(κ/2) ≈ κ² for small κ → κ ≈ √rhs
-        kappa = math.sqrt(rhs)
-        # Refine with one Newton step
-        for _ in range(50):
-            sk2 = math.sinh(kappa / 2)
-            fk  = 2 * sk2**2 - rhs
-            dfk = 2 * sk2 * math.cosh(kappa / 2)
-            if abs(dfk) < 1e-15:
-                break
-            kappa -= fk / dfk
-            kappa = max(kappa, 1e-8)
-        return kappa
+    @property
+    def eta_tilde(self) -> float:
+        """η̃ = η − γτ/2 — the effective temporary-impact coefficient."""
+        return self.eta - 0.5 * self.gamma * self.tau
+
+    def _kappa(self, S0: float = 1.0) -> float:
+        """
+        Per-unit-time urgency κ solving (2/τ²)(cosh(κτ) − 1) = λσ_abs²/η̃,
+        σ_abs = sigma·S0.  Returns 0 for λ = 0 (TWAP).
+        """
+        et = self.eta_tilde
+        if et <= 0:
+            raise ValueError("eta − gamma·tau/2 must be positive for a well-posed AC problem")
+        sig_abs = self.sigma * S0
+        arg = 0.5 * self.tau * sig_abs * math.sqrt(self.lam / et)
+        return 2.0 * math.asinh(arg) / self.tau
 
     def optimal_schedule(self, S0: float = 100.0) -> ExecutionSchedule:
         """
@@ -94,16 +101,15 @@ class AlmgrenChriss:
         Returns ExecutionSchedule with per-period trade sizes.
         """
         N   = self.N
-        kap = self._kappa()
+        kap = self._kappa(S0)
+        T   = N * self.tau
 
-        if kap < 1e-8 or math.sinh(N * kap) < 1e-12:
-            # Degenerate: TWAP
+        if kap * T < 1e-10:
             trades = [self.X0 / N] * N
             return self._build_schedule(trades, S0, is_twap=True)
 
-        # Optimal trajectory x_k = holdings after period k
-        c1 = 2 * math.sinh(kap / 2) / math.sinh(N * kap)
-        x  = [c1 * math.cosh(kap * (N - k + 0.5)) * self.X0 for k in range(N + 1)]
+        sh_T = math.sinh(kap * T)
+        x = [math.sinh(kap * (T - k * self.tau)) / sh_T * self.X0 for k in range(N + 1)]
         x[0] = self.X0
         x[-1] = 0.0
         trades = [x[k] - x[k + 1] for k in range(N)]
@@ -115,28 +121,34 @@ class AlmgrenChriss:
         return self._build_schedule(trades, S0, is_twap=True)
 
     def vwap_schedule(self, volume_profile: List[float], S0: float = 100.0) -> ExecutionSchedule:
-        """Volume-Weighted schedule proportional to expected volume."""
-        v = [float(x) for x in volume_profile[:self.N]]
-        total = sum(v) or 1.0
+        """Volume-Weighted schedule proportional to expected volume (len == N)."""
+        v = [float(x) for x in volume_profile]
+        if len(v) != self.N:
+            raise ValueError(f"volume_profile must have exactly N={self.N} entries")
+        if any(x < 0 for x in v) or sum(v) <= 0:
+            raise ValueError("volume_profile must be non-negative with a positive sum")
+        total = sum(v)
         v = [x / total * self.X0 for x in v]
         return self._build_schedule(v, S0, is_twap=False)
 
     def _build_schedule(self, trades: List[float], S0: float, is_twap: bool) -> ExecutionSchedule:
+        """
+        Expected execution prices, expected shortfall and its variance for a
+        given trade list, under the AC linear-impact model.
+        """
         prices = []
-        S = S0
-        cumulative_impact = 0.0
+        S = S0                     # expected unaffected-by-noise price before trade k
         total_cost = 0.0
+        holdings = self.X0
         variance = 0.0
-
+        sig_abs = self.sigma * S0
         for n_k in trades:
-            v_k = n_k / (self.tau + 1e-30)
-            S   -= self.gamma * n_k   # permanent impact
-            cumulative_impact += self.gamma * n_k
-            exec_price = S - self.eta * v_k   # temporary impact
+            exec_price = S - self.eta * n_k / self.tau     # temporary impact on this trade
             prices.append(exec_price)
             total_cost += n_k * (S0 - exec_price)
-            variance += (n_k * self.sigma * S0) ** 2 * self.tau
-
+            S -= self.gamma * n_k                          # permanent impact after the trade
+            holdings -= n_k
+            variance += sig_abs ** 2 * self.tau * holdings ** 2
         return ExecutionSchedule(
             trades=trades,
             prices=prices,

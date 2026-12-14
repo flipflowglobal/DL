@@ -50,9 +50,8 @@ logger = logging.getLogger("aureon.kernel")
 
 API_HOST = os.getenv("API_HOST", "0.0.0.0")
 API_PORT = int(os.getenv("API_PORT", "8010"))
-HEALTH_URL = os.getenv(
-    "KERNEL_HEALTH_URL", f"http://127.0.0.1:{API_PORT}/health"
-)
+API_BASE_URL = os.getenv("KERNEL_API_URL", f"http://127.0.0.1:{API_PORT}").rstrip("/")
+HEALTH_URL = os.getenv("KERNEL_HEALTH_URL", f"{API_BASE_URL}/health")
 HEALTH_INTERVAL = float(os.getenv("KERNEL_HEALTH_INTERVAL", "10"))
 SNAPSHOT_INTERVAL = float(os.getenv("KERNEL_SNAPSHOT_INTERVAL", "60"))
 AGENT_CHECK_INTERVAL = float(os.getenv("KERNEL_AGENT_CHECK_INTERVAL", "15"))
@@ -60,6 +59,9 @@ MAX_RESTARTS = int(os.getenv("KERNEL_MAX_RESTARTS", "10"))
 BACKOFF_BASE = 2.0  # seconds — doubles each restart attempt
 BACKOFF_CAP = 120.0  # max wait between restarts
 HEALTH_TIMEOUT = float(os.getenv("KERNEL_HEALTH_TIMEOUT", "5"))
+# The restart counter (and so the back-off) only resets after the API has
+# been continuously healthy for this long since its last (re)start.
+STABLE_UPTIME_S = float(os.getenv("KERNEL_STABLE_UPTIME", "60"))
 INTEGRITY_CHECK = os.getenv("KERNEL_INTEGRITY_CHECK", "true").lower() in (
     "1",
     "true",
@@ -86,6 +88,9 @@ class WatchdogKernel:
         self._tasks: list[asyncio.Task] = []
         self._client: Optional[httpx.AsyncClient] = None
         self._start_time: Optional[float] = None
+        # Long-lived: stuck detection compares cycle counts across rounds.
+        self._agent_watchdog = None
+        self._last_snapshot: Optional[dict] = None
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -120,6 +125,8 @@ class WatchdogKernel:
                     if strict:
                         logger.critical("Strict integrity mode — aborting startup")
                         self._running = False
+                        await self._client.aclose()
+                        self._client = None
                         return
                 else:
                     logger.info(
@@ -176,6 +183,10 @@ class WatchdogKernel:
                 "pid": self._api_proc.pid if self._api_proc else None,
                 "restarts": self._restarts,
             },
+            "last_snapshot": self._last_snapshot,
+            "agent_watchdog": (
+                self._agent_watchdog.report() if self._agent_watchdog else None
+            ),
             "config": {
                 "health_interval": HEALTH_INTERVAL,
                 "snapshot_interval": SNAPSHOT_INTERVAL,
@@ -202,12 +213,19 @@ class WatchdogKernel:
                 API_HOST,
                 "--port",
                 str(API_PORT),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                # Inherit the kernel's stdout/stderr.  Un-drained PIPEs would
+                # fill (~64 KiB of logs) and block the server.
+                stdout=None,
+                stderr=None,
             )
             logger.info("API server started (pid=%d)", self._api_proc.pid)
             # Allow the server to bind
             await asyncio.sleep(2.0)
+            if self._api_proc.returncode is not None:
+                logger.error(
+                    "API server exited immediately (code=%s)", self._api_proc.returncode
+                )
+                return False
             return True
         except Exception as exc:
             logger.error("Failed to start API server: %s", exc)
@@ -260,13 +278,28 @@ class WatchdogKernel:
             if not self._running:
                 break
 
+            # A dead process needs no further probing.
+            if self._api_proc is not None and self._api_proc.returncode is not None:
+                logger.error(
+                    "API server process exited (code=%s) — restarting",
+                    self._api_proc.returncode,
+                )
+                consecutive_failures = 0
+                await self._restart_api()
+                continue
+
             healthy = await self._check_health()
             if healthy:
                 consecutive_failures = 0
-                # Reset restart counter on sustained health
-                if self._restarts > 0:
+                # Reset restart counter only on *sustained* health, otherwise
+                # a crash-looping server would never back off.
+                if (
+                    self._restarts > 0
+                    and time.monotonic() - self._last_start >= STABLE_UPTIME_S
+                ):
                     logger.info(
-                        "API server recovered — resetting restart counter"
+                        "API server stable for %.0fs — resetting restart counter",
+                        STABLE_UPTIME_S,
                     )
                     self._restarts = 0
             else:
@@ -292,23 +325,76 @@ class WatchdogKernel:
 
     # ── Snapshot Loop ─────────────────────────────────────────────────────────
 
+    async def _gather_remote_state(self) -> Optional[dict]:
+        """
+        Read agent state from the API process (the kernel does not own the
+        trading-agent registry).  Returns None if the API cannot be read —
+        an empty snapshot must never shadow the last real one.
+        """
+        if not self._client:
+            return None
+        try:
+            resp = await self._client.get(f"{API_BASE_URL}/agents")
+            resp.raise_for_status()
+            agents = list(resp.json().get("agents", []))
+        except Exception as exc:
+            logger.warning("Cannot read agents from API for snapshot: %s", exc)
+            return None
+
+        performance = []
+        for info in agents:
+            agent_id = info.get("agent_id")
+            if not agent_id:
+                continue
+            try:
+                r = await self._client.get(f"{API_BASE_URL}/agents/{agent_id}/performance")
+                if r.status_code == 200:
+                    performance.append(r.json())
+            except Exception as exc:
+                logger.debug("performance read for %s failed: %s", agent_id, exc)
+
+        # Ask the API to persist full restorable agent snapshots (config +
+        # paper account; private keys redacted) to vault/registry.json.
+        registry_saved = False
+        try:
+            r = await self._client.post(f"{API_BASE_URL}/registry/save")
+            registry_saved = r.status_code == 200
+        except Exception as exc:
+            logger.debug("registry save via API failed: %s", exc)
+
+        return {
+            "version": "1.0",
+            "source": "api",
+            "agents": agents,
+            "agent_count": len(agents),
+            "agent_performance": performance,
+            "registry_file_saved": registry_saved,
+        }
+
+    async def _take_snapshot(self) -> Optional[dict]:
+        """Gather remote state and persist it via the StateManager."""
+        from core.state_manager import state_manager
+
+        state = await self._gather_remote_state()
+        if state is None:
+            return None
+        snapshot = await state_manager.snapshot(state=state)
+        self._last_snapshot = snapshot
+        logger.debug(
+            "State snapshot completed: %d agents, db=%s",
+            snapshot.get("agent_count", 0),
+            snapshot.get("db_path", "?"),
+        )
+        return snapshot
+
     async def _snapshot_loop(self) -> None:
         """Periodically trigger state snapshots via the StateManager."""
-        # Lazy import to avoid circular imports at module level
         while self._running:
             await asyncio.sleep(SNAPSHOT_INTERVAL)
             if not self._running:
                 break
-
             try:
-                from core.state_manager import state_manager
-
-                snapshot = await state_manager.snapshot()
-                logger.debug(
-                    "State snapshot completed: %d agents, db=%s",
-                    snapshot.get("agent_count", 0),
-                    snapshot.get("db_path", "?"),
-                )
+                await self._take_snapshot()
             except Exception as exc:
                 logger.error("Snapshot failed: %s", exc)
 
@@ -322,17 +408,27 @@ class WatchdogKernel:
                 break
 
             try:
-                from agents.watchdog_agent import AgentWatchdog
+                if self._agent_watchdog is None:
+                    from agents.watchdog_agent import AgentWatchdog, HttpAgentSource
 
-                watchdog = AgentWatchdog()
-                report = await watchdog.check_all()
+                    if not self._client:
+                        continue
+                    self._agent_watchdog = AgentWatchdog(
+                        source=HttpAgentSource(API_BASE_URL, self._client)
+                    )
+                report = await self._agent_watchdog.check_all()
                 if report.get("restarted"):
                     logger.warning(
                         "Agent watchdog restarted agents: %s",
                         report["restarted"],
                     )
+                if report.get("errors"):
+                    logger.error(
+                        "Agent watchdog: agents left in error state: %s",
+                        report["errors"],
+                    )
             except Exception as exc:
-                logger.debug("Agent watchdog cycle: %s", exc)
+                logger.warning("Agent watchdog cycle failed: %s", exc)
 
     # ── Shutdown ──────────────────────────────────────────────────────────────
 
@@ -340,6 +436,15 @@ class WatchdogKernel:
         """Graceful shutdown of all managed components."""
         logger.info("WatchdogKernel shutting down …")
         self._running = False
+
+        # Final snapshot — taken while the API (which owns the agents) is
+        # still alive; afterwards there is nothing left to capture.
+        if self._api_proc is not None and self._api_proc.returncode is None:
+            try:
+                if await self._take_snapshot() is not None:
+                    logger.info("Final state snapshot saved")
+            except Exception as exc:
+                logger.warning("Final snapshot failed: %s", exc)
 
         # Stop API server
         if self._api_proc and self._api_proc.returncode is None:
@@ -351,15 +456,6 @@ class WatchdogKernel:
                     self._api_proc.kill()
                 except ProcessLookupError:
                     pass
-
-        # Final snapshot
-        try:
-            from core.state_manager import state_manager
-
-            await state_manager.snapshot()
-            logger.info("Final state snapshot saved")
-        except Exception as exc:
-            logger.warning("Final snapshot failed: %s", exc)
 
         # Close HTTP client
         if self._client:

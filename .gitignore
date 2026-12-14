@@ -71,3 +71,7 @@ data/
 reports/
 cluster-server/
 
+
+# Watchdog FileAgent pre-restore backups and DB quarantines
+.watchdog_backups/
+*.corrupt_*.bak

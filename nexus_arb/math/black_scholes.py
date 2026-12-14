@@ -111,24 +111,58 @@ class BlackScholes:
         self,
         market_price: float,
         option_type: str = "call",
-        tol: float = 1e-6,
-        max_iter: int = 100,
+        tol: float = 1e-8,
+        max_iter: int = 200,
     ) -> Optional[float]:
-        """Newton-Raphson implied volatility solver."""
-        sigma = 0.30
-        for _ in range(max_iter):
-            self.sigma = sigma
-            price = self.call_price() if option_type == "call" else self.put_price()
-            diff  = price - market_price
-            if abs(diff) < tol:
-                return sigma
-            d1, _ = self._d1_d2()
-            vega_raw = self.S * self._n(d1) * math.sqrt(max(self.T, 1e-10))
-            if vega_raw < 1e-12:
-                break
-            sigma -= diff / vega_raw
-            sigma = max(1e-4, min(sigma, 10.0))
-        return sigma if sigma > 0 else None
+        """
+        Implied volatility by safeguarded Newton-Raphson (bisection fallback
+        on the bracket [1e-6, 10]).  Returns None when ``market_price`` lies
+        outside the no-arbitrage bounds or no root is found — never an
+        unconverged guess.  ``self.sigma`` is left unchanged.
+        """
+        if option_type not in ("call", "put"):
+            raise ValueError("option_type must be 'call' or 'put'")
+        if self.T <= 0 or self.S <= 0 or self.K <= 0:
+            return None
+        disc_K = self.K * math.exp(-self.r * self.T)
+        if option_type == "call":
+            lower, upper = max(self.S - disc_K, 0.0), self.S
+        else:
+            lower, upper = max(disc_K - self.S, 0.0), disc_K
+        if not (lower < market_price < upper):
+            return None
+
+        saved = self.sigma
+
+        def price_at(sig: float) -> float:
+            self.sigma = sig
+            return self.call_price() if option_type == "call" else self.put_price()
+
+        try:
+            lo, hi = 1e-6, 10.0
+            if price_at(hi) < market_price or price_at(lo) > market_price:
+                return None
+            sigma = 0.3
+            for _ in range(max_iter):
+                diff = price_at(sigma) - market_price
+                if abs(diff) < tol:
+                    return sigma
+                if diff > 0:
+                    hi = sigma
+                else:
+                    lo = sigma
+                d1, _ = self._d1_d2()
+                vega_raw = self.S * self._n(d1) * math.sqrt(self.T)
+                step_ok = vega_raw > 1e-14
+                if step_ok:
+                    cand = sigma - diff / vega_raw
+                    step_ok = lo < cand < hi
+                sigma = cand if step_ok else 0.5 * (lo + hi)
+                if hi - lo < 1e-12:
+                    return sigma
+            return None
+        finally:
+            self.sigma = saved
 
     @classmethod
     def put_call_parity_check(cls, call: float, put: float, S: float, K: float, T: float, r: float) -> float:

@@ -67,11 +67,13 @@ class Metrics:
         return self.total_requests / max(self.duration, 0.001)
 
     def percentile(self, p: float) -> float:
+        """Nearest-rank percentile (p in [0, 100])."""
         if not self.latencies:
             return 0.0
+        import math
         s = sorted(self.latencies)
-        idx = int(len(s) * p / 100)
-        return s[min(idx, len(s) - 1)]
+        rank = max(1, math.ceil(len(s) * p / 100))
+        return s[min(rank, len(s)) - 1]
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -93,16 +95,30 @@ class Metrics:
 # ── Single request helper ─────────────────────────────────────────────────────
 
 async def hit(client: httpx.AsyncClient, method: str, url: str, m: Metrics, **kwargs) -> dict | None:
+    """
+    Issue one request and record exactly one metric sample for it.
+
+    Returns the decoded JSON body for 2xx/3xx responses that carry one, else
+    None (e.g. 204 No Content from DELETE is a success with no body).
+    """
     t0 = time.monotonic()
     try:
         r = await client.request(method, url, **kwargs)
-        lat = time.monotonic() - t0
-        m.record(r.status_code, lat)
-        return r.json() if r.status_code < 400 else None
     except Exception as e:
-        lat = time.monotonic() - t0
-        m.record(0, lat, error=str(e)[:80])
+        m.record(0, time.monotonic() - t0, error=f"{type(e).__name__}: {str(e)[:60]}")
         return None
+    lat = time.monotonic() - t0
+    if r.status_code >= 400:
+        m.record(r.status_code, lat, error=f"HTTP {r.status_code} {method} {url.split('?')[0]}")
+        return None
+    m.record(r.status_code, lat)
+    if r.status_code == 204 or not r.content:
+        return None
+    try:
+        data = r.json()
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else {"_body": data}
 
 
 # ── Endpoint definitions ──────────────────────────────────────────────────────
@@ -172,9 +188,12 @@ async def smoke_test() -> dict:
 
         # 3. Discovery endpoints
         print("  [3/6] Discovery endpoints...", end=" ", flush=True)
+        ok = 0
         for ep in ["/strategies", "/chains", "/tokens"]:
+            before = m.successes
             await hit(c, "GET", ep, m)
-        print(f"OK (3 endpoints)")
+            ok += m.successes - before
+        print(f"{'OK' if ok == 3 else 'FAIL'} ({ok}/3 endpoints)")
 
         # 4. Create agents
         print("  [4/6] Create agents...", end=" ", flush=True)
@@ -182,20 +201,25 @@ async def smoke_test() -> dict:
             data = await hit(c, "POST", url, m, json=body)
             if data and "agent_id" in data:
                 agent_ids.append(data["agent_id"])
-        print(f"OK ({len(agent_ids)} agents)")
+        n_post = len(ENDPOINTS_POST)
+        print(f"{'OK' if len(agent_ids) == n_post else 'FAIL'} ({len(agent_ids)}/{n_post} agents)")
 
         # 5. List + Get agents
         print("  [5/6] List + Get agents...", end=" ", flush=True)
+        before = m.successes
         await hit(c, "GET", "/agents", m)
         for aid in agent_ids:
             await hit(c, "GET", f"/agents/{aid}", m)
-        print(f"OK")
+        ok = m.successes - before
+        print(f"{'OK' if ok == len(agent_ids) + 1 else 'FAIL'} ({ok}/{len(agent_ids) + 1})")
 
         # 6. Delete agents (cleanup)
         print("  [6/6] Cleanup (delete agents)...", end=" ", flush=True)
+        before = m.successes
         for aid in agent_ids:
             await hit(c, "DELETE", f"/agents/{aid}", m)
-        print(f"OK ({len(agent_ids)} deleted)")
+        ok = m.successes - before
+        print(f"{'OK' if ok == len(agent_ids) else 'FAIL'} ({ok}/{len(agent_ids)} deleted)")
 
     m.end_time = time.monotonic()
     return m.summary()
@@ -316,11 +340,13 @@ async def stress_test(duration_s: int) -> dict:
                     created_ids.append(data["agent_id"])
 
             # Occasionally delete an agent
-            if m.total_requests % 50 == 0 and created_ids:
+            if m.total_requests % 50 == 0:
+                old = None
                 async with id_lock:
                     if created_ids:
                         old = created_ids.pop(0)
-                await hit(client, "DELETE", f"/agents/{old}", m)
+                if old is not None:
+                    await hit(client, "DELETE", f"/agents/{old}", m)
 
             await asyncio.sleep(random.uniform(0.01, 0.1))
 
@@ -352,7 +378,7 @@ async def stress_test(duration_s: int) -> dict:
             mem = tracemalloc.get_traced_memory()
             print(f"  [{elapsed:.0f}s] {m.total_requests} reqs, "
                   f"{m.rps:.1f} rps, {m.successes}/{m.total_requests} ok, "
-                  f"mem={mem[0] / 1024 / 1024:.1f}MB")
+                  f"harness-mem={mem[0] / 1024 / 1024:.1f}MB")
 
         await asyncio.gather(*tasks, return_exceptions=True)
 

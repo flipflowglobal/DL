@@ -32,10 +32,12 @@ class OptimResult:
 class _SurrogateMLP:
     """2-layer MLP: n -> 32 -> 16 -> 1 with ReLU, trained by SGD."""
 
-    def __init__(self, n_in: int, lr: float = 0.01) -> None:
+    def __init__(self, n_in: int, lr: float = 0.01,
+                 rng: Optional[np.random.Generator] = None) -> None:
         self._n = n_in
         self._lr = lr
-        rng = np.random.default_rng(0)
+        rng = rng if rng is not None else np.random.default_rng(0)
+        self._rng = rng
         self._W1 = rng.normal(0, math.sqrt(2.0 / max(n_in, 1)), (32, n_in))
         self._b1 = np.zeros(32)
         self._W2 = rng.normal(0, math.sqrt(2.0 / 32), (16, 32))
@@ -60,7 +62,7 @@ class _SurrogateMLP:
             return
         N = len(X)
         for _ in range(n_epochs):
-            perm = np.random.permutation(N)
+            perm = self._rng.permutation(N)
             for i in perm:
                 x_i = X[i]
                 y_i = float(y[i])
@@ -103,8 +105,22 @@ class BIPOPCMAESOptimiser:
     def __init__(self, n: int, sigma0: float = 0.3, max_evals: int = 10_000,
                  tol: float = 1e-8, popsize: int = 0, use_surrogate: bool = True,
                  bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
-                 event_bus=None) -> None:
+                 event_bus=None, f_target: Optional[float] = None,
+                 seed: Optional[int] = None) -> None:
+        """
+        ``tol`` is a step-size tolerance (stop a run when σ < tol).
+        ``f_target`` optionally stops everything once f ≤ f_target — the
+        objective's optimum is NOT assumed to be 0 (e.g. a negative-Sharpe
+        objective is routinely < 0, which the old ``f < tol`` test mistook
+        for convergence after one generation).
+        """
+        if n < 1:
+            raise ValueError("n must be >= 1")
+        if sigma0 <= 0:
+            raise ValueError("sigma0 must be positive")
         self._n = n
+        self._f_target = f_target
+        self._rng = np.random.default_rng(seed)
         self._sig0 = sigma0
         self._maxev = max_evals
         self._tol = tol
@@ -112,7 +128,7 @@ class BIPOPCMAESOptimiser:
         self._use_surr = use_surrogate
         self._bus = event_bus
         self._lam0 = popsize if popsize > 0 else int(4 + math.floor(3 * math.log(max(n, 1))))
-        self._surrogate = _SurrogateMLP(n) if use_surrogate else None
+        self._surrogate = _SurrogateMLP(n, rng=self._rng) if use_surrogate else None
         self._budget_large = max_evals // 2
         self._budget_small = max_evals - self._budget_large
 
@@ -150,7 +166,7 @@ class BIPOPCMAESOptimiser:
         while n_evals < budget:
             candidates = []
             for _ in range(lam):
-                z = np.random.randn(n)
+                z = self._rng.standard_normal(n)
                 y = eig_vecs @ (eig_vals * z)
                 x = m + sigma * y
                 if self._bounds is not None:
@@ -193,8 +209,11 @@ class BIPOPCMAESOptimiser:
             sigma = sigma * math.exp((c_sig / d_sig) * (norm_ps / chi_n - 1.0))
             sigma = max(min(sigma, 1e6), 1e-12)
             p_c = (1.0 - c_c) * p_c + hs * math.sqrt(c_c * (2.0 - c_c) * mu_eff) * y_w
+            # (1 − h_σ)·c_c(2 − c_c)·C compensates the variance lost when the
+            # p_c update is stalled (Hansen 2016, eq. 47/(1-h_σ) correction).
+            delta_hs = (1.0 - hs) * c_c * (2.0 - c_c)
             C = ((1.0 - c_1 - c_mu) * C
-                 + c_1 * np.outer(p_c, p_c)
+                 + c_1 * (np.outer(p_c, p_c) + delta_hs * C)
                  + c_mu * sum(float(w[i]) * np.outer(mu_eff_cands[i][2], mu_eff_cands[i][2])
                               for i in range(len(mu_eff_cands))))
             C = 0.5 * (C + C.T)
@@ -206,9 +225,12 @@ class BIPOPCMAESOptimiser:
                     eig_vals = np.sqrt(np.maximum(eig_vals_raw, 1e-20))
                 except np.linalg.LinAlgError:
                     pass
-            if sigma < self._tol or f_opt < self._tol:
+            if sigma < self._tol or self._reached_target(f_opt):
                 break
         return x_opt, f_opt, n_evals, history
+
+    def _reached_target(self, f_val: float) -> bool:
+        return self._f_target is not None and f_val <= self._f_target
 
     def optimise(self, f: Callable[[np.ndarray], float], x0: np.ndarray) -> OptimResult:
         x0 = np.asarray(x0, dtype=float)
@@ -223,18 +245,21 @@ class BIPOPCMAESOptimiser:
         while total_ev < self._maxev:
             regime = "large" if restart % 2 == 0 else "small"
             if regime == "large":
+                if restart > 0:
+                    lam_large = lam_large * 2      # IPOP: double λ on each large restart
                 lam = lam_large
                 sigma = self._sig0
-                if restart > 0:
-                    lam_large = lam_large * 2
                 budget = min(self._budget_large, self._maxev - total_ev)
             else:
-                lam = max(self._lam0 // 2, 2)
-                sigma = float(np.random.uniform(0.0, 0.2 * self._sig0))
+                # BIPOP small regime (Hansen 2009): λ_s = ⌊λ0·(½λ_L/λ0)^(U²)⌋,
+                # σ_s = σ0·10^(−2U), U ~ U(0,1).  σ is never 0.
+                u = float(self._rng.uniform())
+                lam = max(int(self._lam0 * (0.5 * lam_large / self._lam0) ** (u * u)), 2)
+                sigma = self._sig0 * 10.0 ** (-2.0 * float(self._rng.uniform()))
                 budget = min(self._budget_small // max(restart, 1), self._maxev - total_ev)
             if budget <= 0:
                 break
-            start = x0 + np.random.randn(self._n) * self._sig0 * (restart ** 0.5)
+            start = x0 + self._rng.standard_normal(self._n) * self._sig0 * (restart ** 0.5)
             if self._bounds is not None:
                 start = np.clip(start, self._bounds[0], self._bounds[1])
             x_r, f_r, ev_r, hist_r = self._run_cmaes(f, start, sigma, lam, budget)
@@ -244,7 +269,7 @@ class BIPOPCMAESOptimiser:
                 best_f = f_r
                 best_x = x_r.copy()
                 best_hist = hist_r
-            if f_r < self._tol:
+            if self._reached_target(f_r):
                 converged = True
                 break
             restart += 1

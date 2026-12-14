@@ -68,6 +68,12 @@ class WatchdogAgent(ABC):
         # Shared-mind bridge — injected by kernel after registration
         self.mind: Optional["SyncBridge"] = None
 
+        # When True the poll loop heals CRITICAL events itself (standalone
+        # use).  A WatchdogKernel sets this to False and heals through its
+        # gated path (cool-down → consensus → _try_heal), so a failure is
+        # never healed twice nor behind the gates' back.
+        self.self_heal: bool = True
+
         self._running:          bool              = False
         self._task:             Optional[asyncio.Task] = None
         self._failures:         int               = 0
@@ -83,6 +89,8 @@ class WatchdogAgent(ABC):
 
     async def start(self) -> None:
         """Launch the polling loop as an asyncio Task."""
+        if self._task is not None and not self._task.done():
+            return                      # already running — never poll twice
         self._running    = True
         self._started_at = time.monotonic()
         self._task = asyncio.create_task(
@@ -149,7 +157,10 @@ class WatchdogAgent(ABC):
 
             if event.severity == EventSeverity.CRITICAL:
                 self._failures += 1
-                healed = await self._try_heal(event)
+                if self.self_heal:
+                    healed = await self._try_heal(event)
+                else:
+                    healed = True      # the kernel owns healing
                 if not healed:
                     self.log.error(
                         "Healing FAILED for %s (failure #%d)", self.source, self._failures

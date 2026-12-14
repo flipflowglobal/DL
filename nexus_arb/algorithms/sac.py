@@ -119,6 +119,7 @@ class SoftActorCritic:
         self.target_entropy = -np.log(1.0 / n_actions) * 0.98
         self.n_actions = n_actions
         rng = np.random.default_rng(seed)
+        self._rng = rng
 
         dims = (state_dim, 128, 128, n_actions)
         self.actor   = _MLP(dims, rng)
@@ -138,14 +139,15 @@ class SoftActorCritic:
 
     def _policy(self, s: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         logits = self.actor.forward(s, activate_last=False)
-        probs  = _softmax(logits)
-        log_probs = np.log(probs + 1e-8)
+        shifted = logits - logits.max(axis=-1, keepdims=True)
+        log_probs = shifted - np.log(np.exp(shifted).sum(axis=-1, keepdims=True))   # exact log-softmax
+        probs = np.exp(log_probs)
         return probs, log_probs
 
     def select_action(self, state: np.ndarray, rng: Optional[np.random.Generator] = None) -> int:
         s = np.atleast_2d(state).astype(float)
         probs, _ = self._policy(s)
-        rng = rng or np.random.default_rng()
+        rng = rng or self._rng
         return int(rng.choice(self.n_actions, p=probs[0]))
 
     def train_step(
@@ -192,14 +194,21 @@ class SoftActorCritic:
         q1_s = self.critic1.forward(s, activate_last=False)
         q2_s = self.critic2.forward(s, activate_last=False)
         min_q = np.minimum(q1_s, q2_s)
-        g_actor = (alpha * (lp_s + 1) - min_q) * probs_s / B
-        self.actor.backward(g_actor)
+        # L_π = mean_s Σ_a π_a (α log π_a − Q_a).  ∂L/∂π_a = α(log π_a + 1) − Q_a;
+        # chain through the softmax: ∂L/∂z_k = π_k (g_k − Σ_a π_a g_a).
+        g_pi = alpha * (lp_s + 1.0) - min_q
+        g_logits = probs_s * (g_pi - (probs_s * g_pi).sum(axis=1, keepdims=True)) / B
+        self._policy(s)                      # re-cache actor activations for backward
+        self.actor.backward(g_logits)
         self.actor.step(self.lr)
 
         # Temperature update
         if self.tune_alpha:
-            entropy_err = float(-(probs_s * lp_s).sum(axis=1).mean()) - self.target_entropy
-            d_la = -entropy_err
+            # J(α) = E_s[ α · (H(π(·|s)) − H_target) ]  (Christodoulou 2019);
+            # gradient descent on log α lowers α when entropy exceeds target
+            # and raises it when the policy is too deterministic.
+            entropy = float(-(probs_s * lp_s).sum(axis=1).mean())
+            d_la = alpha * (entropy - self.target_entropy)
             self._t_alpha += 1
             beta1, beta2, eps = 0.9, 0.999, 1e-8
             self._m_alpha = beta1 * self._m_alpha + (1 - beta1) * d_la

@@ -170,8 +170,20 @@ class IntegrityChecker:
         # Load or generate manifest
         if self._manifest is None:
             if self._manifest_path.exists():
-                with open(self._manifest_path) as f:
-                    self._manifest = json.load(f)
+                try:
+                    self._manifest = self._load_manifest()
+                except ValueError as exc:
+                    # An unreadable manifest is itself an integrity failure —
+                    # never silently regenerate (that would bless tampering).
+                    logger.error("Integrity manifest unreadable: %s", exc)
+                    return {
+                        "passed": False,
+                        "checked": 0,
+                        "failures": [str(self._manifest_path)],
+                        "missing": [],
+                        "new_files": False,
+                        "error": str(exc),
+                    }
             else:
                 self.generate_manifest()
                 return {
@@ -188,7 +200,10 @@ class IntegrityChecker:
         checked = 0
 
         for rel_path, info in stored_files.items():
-            full = self._repo_root / rel_path
+            full = self._resolve(rel_path)
+            if full is None:
+                failures.append(rel_path)
+                continue
             if not full.exists():
                 if not info.get("optional"):
                     missing.append(rel_path)
@@ -196,12 +211,12 @@ class IntegrityChecker:
 
             checked += 1
             current_hash = _sha256(full)
-            if current_hash != info["sha256"]:
+            if current_hash != info.get("sha256"):
                 failures.append(rel_path)
                 logger.warning(
                     "Integrity MISMATCH: %s (expected=%s got=%s)",
                     rel_path,
-                    info["sha256"][:12],
+                    str(info.get("sha256"))[:12],
                     current_hash[:12],
                 )
 
@@ -229,8 +244,10 @@ class IntegrityChecker:
         """Check a single file against the manifest."""
         if self._manifest is None:
             if self._manifest_path.exists():
-                with open(self._manifest_path) as f:
-                    self._manifest = json.load(f)
+                try:
+                    self._manifest = self._load_manifest()
+                except ValueError:
+                    return False   # corrupt manifest — cannot vouch for anything
             else:
                 return True  # no manifest yet — skip
 
@@ -238,15 +255,36 @@ class IntegrityChecker:
         if not info:
             return True  # file not in manifest — skip
 
-        full = self._repo_root / rel_path
-        if not full.exists():
+        full = self._resolve(rel_path)
+        if full is None or not full.exists():
             return False
 
-        return _sha256(full) == info["sha256"]
+        return _sha256(full) == info.get("sha256")
 
     def get_manifest(self) -> Optional[Dict[str, Any]]:
         """Return the current manifest, loading from disk if needed."""
         if self._manifest is None and self._manifest_path.exists():
-            with open(self._manifest_path) as f:
-                self._manifest = json.load(f)
+            self._manifest = self._load_manifest()
         return self._manifest
+
+    # ── helpers ───────────────────────────────────────────────────────────────
+
+    def _load_manifest(self) -> Dict[str, Any]:
+        """Read and validate the manifest file; raises ValueError if corrupt."""
+        try:
+            with open(self._manifest_path) as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"cannot read manifest {self._manifest_path}: {exc}") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
+            raise ValueError(f"malformed manifest {self._manifest_path}: no 'files' mapping")
+        return data
+
+    def _resolve(self, rel_path: str) -> Optional[Path]:
+        """Resolve a manifest path inside the repo root (None if it escapes)."""
+        root = self._repo_root.resolve()
+        full = (root / rel_path).resolve()
+        if full != root and root not in full.parents:
+            logger.error("Manifest path escapes repo root: %s", rel_path)
+            return None
+        return full

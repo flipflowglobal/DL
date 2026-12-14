@@ -103,10 +103,10 @@ run_action() {
             "$PYTHON" flashloan_terminal.py --auto
             ;;
         4|api)
-            info "Starting FastAPI server on 0.0.0.0:${API_PORT:-8000} …"
+            info "Starting FastAPI server on ${API_HOST:-127.0.0.1}:${API_PORT:-8000} …"
             info "Access: http://localhost:${API_PORT:-8000}/docs"
             uvicorn main:app \
-                --host "${API_HOST:-0.0.0.0}" \
+                --host "${API_HOST:-127.0.0.1}" \
                 --port "${API_PORT:-8000}" \
                 --reload
             ;;
@@ -172,7 +172,8 @@ from nexus_arb.revenue.liquidation_scanner import LiquidationScanner
 
 rpc = os.getenv("RPC_URL") or sys.exit("RPC_URL not set in .env")
 w3  = Web3(Web3.HTTPProvider(rpc))
-eth_price  = float(os.getenv("FALLBACK_ETH_PRICE", "2000"))
+from scripts.chain_helpers import require_live_eth_usd
+eth_price = require_live_eth_usd(w3)  # Chainlink on-chain, then CoinGecko; no constant fallback
 executor   = os.getenv("LIQUIDATION_EXECUTOR_ADDRESS", "")
 dry_run    = os.getenv("DRY_RUN", "true").lower() != "false"
 min_profit = float(os.getenv("LIQUIDATION_MIN_PROFIT_USD", os.getenv("MIN_PROFIT_USD", "5")))
@@ -224,7 +225,8 @@ from nexus_arb.flash_loan_executor import FlashLoanExecutor
 rpc = os.getenv("RPC_URL") or sys.exit("RPC_URL not set in .env")
 w3  = Web3(Web3.HTTPProvider(rpc))
 dry_run    = os.getenv("DRY_RUN", "true").lower() != "false"
-eth_price  = float(os.getenv("FALLBACK_ETH_PRICE", "2000"))
+from scripts.chain_helpers import require_live_eth_usd
+eth_price = require_live_eth_usd(w3)  # Chainlink on-chain, then CoinGecko; no constant fallback
 loan_eth   = float(os.getenv("FLASH_LOAN_AMOUNT_ETH", "0.01"))
 min_profit = float(os.getenv("ARB_MIN_PROFIT_USD", "2.0"))
 scan_interval = int(os.getenv("ARB_SCAN_INTERVAL", "3"))

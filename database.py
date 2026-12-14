@@ -66,24 +66,30 @@ class Database:
 
     async def add_agent(
         self, agent_id: str, name: str, agent_type: str
-    ) -> None:
+    ) -> bool:
         """
-        Insert a new agent record.  Silently ignores duplicate agent_id.
+        Insert a new agent record.  Duplicate agent_id is ignored.
 
         Args:
             agent_id:   unique identifier (e.g. "AUREON").
             name:       human-readable name.
             agent_type: role label (e.g. "trader", "monitor").
+
+        Returns:
+            True if a new row was inserted, False if the id already existed
+            or the write failed (failure is logged).
         """
         try:
             async with aiosqlite.connect(self.db_path) as conn:
-                await conn.execute(
+                cur = await conn.execute(
                     "INSERT OR IGNORE INTO agents (id, name, type) VALUES (?, ?, ?)",
                     (agent_id, name, agent_type),
                 )
                 await conn.commit()
+                return cur.rowcount > 0
         except Exception as exc:
             logger.error("add_agent(%s) failed: %s", agent_id, exc)
+            return False
 
     async def get_agents(self) -> list[dict[str, Any]]:
         """Return all registered agents as a list of dicts."""
@@ -130,7 +136,11 @@ class Database:
             task_id:   override auto-generated UUID (optional).
 
         Returns:
-            The task id string.
+            The task id string of the persisted row.
+
+        Raises:
+            Exception: the underlying database error if the task could not be
+            stored — an id is never returned for a task that does not exist.
         """
         tid = task_id or str(uuid.uuid4())
         try:
@@ -145,6 +155,7 @@ class Database:
                 await conn.commit()
         except Exception as exc:
             logger.error("add_task(%s, %s) failed: %s", agent_id, task_type, exc)
+            raise
         return tid
 
     async def update_task(
@@ -152,7 +163,7 @@ class Database:
         task_id: str,
         status: str,
         result: str = "",
-    ) -> None:
+    ) -> bool:
         """
         Update the status and result of an existing task.
 
@@ -160,10 +171,14 @@ class Database:
             task_id: UUID of the task to update.
             status:  new status string (e.g. "done", "error").
             result:  JSON-serialised result payload.
+
+        Returns:
+            True if the task existed and was updated, False if no task has
+            that id or the write failed (failure is logged).
         """
         try:
             async with aiosqlite.connect(self.db_path) as conn:
-                await conn.execute(
+                cur = await conn.execute(
                     """
                     UPDATE tasks
                     SET status = ?, result = ?, updated_at = CURRENT_TIMESTAMP
@@ -172,8 +187,13 @@ class Database:
                     (status, result, task_id),
                 )
                 await conn.commit()
+                if cur.rowcount == 0:
+                    logger.warning("update_task: task_id %r not found", task_id)
+                    return False
+                return True
         except Exception as exc:
             logger.error("update_task(%s) failed: %s", task_id, exc)
+            return False
 
     async def get_tasks(
         self, agent_id: str, limit: int = 100

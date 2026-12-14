@@ -8,9 +8,13 @@ Monitors system-level resources on the host machine:
   - Open file descriptors (this process)
 
 Self-healing:
-  - High CPU     → trigger gc.collect() + log (no process kill)
-  - Low disk     → log CRITICAL + attempt deletion of .bak / .log > 30 days
-  - Memory leak  → log CRITICAL (operator must intervene)
+  - High CPU     → no automatic remedy (reported as a failed heal so the
+                   HealingStrategy escalates to the operator)
+  - Low disk     → delete rotated/plain *.log files older than 30 days in
+                   the repository (never in .git, agent worktrees, venvs or
+                   node_modules; DB quarantines and source backups are kept);
+                   healed only if disk usage actually drops below critical
+  - Memory high  → gc.collect(); healed only if usage drops below critical
 """
 
 from __future__ import annotations
@@ -36,15 +40,18 @@ logger = logging.getLogger("watchdog.agent.resource")
 
 _REPO_ROOT = Path(__file__).parent.parent.parent
 
-# Thresholds
-CPU_WARN_PCT    = 85.0   # % aggregate CPU — warn
-CPU_CRIT_PCT    = 95.0   # % aggregate CPU — critical
-MEM_WARN_PCT    = 80.0   # % system memory used — warn
-MEM_CRIT_PCT    = 92.0   # % system memory used — critical
-DISK_WARN_PCT   = 80.0   # % disk used — warn
-DISK_CRIT_PCT   = 90.0   # % disk used — critical
-FD_WARN         = 800    # open file descriptors — warn
-FD_CRIT         = 1_000  # open file descriptors — critical
+# Thresholds (env-overridable via watchdog.config)
+from watchdog.config import (  # noqa: E402
+    CPU_CRIT_PCT, CPU_WARN_PCT, DISK_CRIT_PCT, DISK_WARN_PCT,
+    FD_CRIT, FD_WARN, MEM_CRIT_PCT, MEM_WARN_PCT,
+)
+
+#: Directories never touched by disk cleanup.
+_CLEANUP_SKIP_DIRS = frozenset({
+    ".git", ".claude", ".watchdog_backups", "node_modules",
+    ".venv", "venv", "env", "site-packages", "__pycache__",
+})
+STALE_LOG_AGE_S = 30 * 86_400
 
 
 class ResourceAgent(WatchdogAgent):
@@ -182,38 +189,65 @@ class ResourceAgent(WatchdogAgent):
 
     async def heal(self, event: WatchdogEvent) -> bool:
         if event.event_type == EventType.RESOURCE_CPU_HIGH:
-            collected = gc.collect(generation=2)
-            self.log.warning("GC collect triggered — freed %d objects", collected)
-            return True   # best-effort
+            self.log.warning(
+                "CPU critically high — no safe automatic remedy; operator action required"
+            )
+            return False
 
         if event.event_type == EventType.RESOURCE_DISK_CRITICAL:
-            return self._cleanup_stale_files()
+            self._cleanup_stale_files()
+            pct = self._disk_pct()
+            return pct is not None and pct < DISK_CRIT_PCT
 
         if event.event_type == EventType.RESOURCE_MEM_HIGH:
             collected = gc.collect(generation=2)
-            self.log.warning(
-                "Memory critical — GC freed %d objects. Manual investigation required.", collected
-            )
-            return False   # operator must intervene
+            self.log.warning("Memory critical — GC freed %d objects", collected)
+            try:
+                return psutil.virtual_memory().percent < MEM_CRIT_PCT
+            except Exception:
+                return False
 
         return False
 
-    def _cleanup_stale_files(self) -> bool:
-        """Delete .bak and .log files older than 30 days from the repo root."""
-        cutoff = time.time() - 30 * 86_400
+    def _disk_pct(self) -> Optional[float]:
+        try:
+            return float(psutil.disk_usage(str(self.repo_root)).percent)
+        except Exception:
+            return None
+
+    def _stale_log_files(self, now: Optional[float] = None) -> list:
+        """*.log / *.log.N files older than STALE_LOG_AGE_S outside skipped dirs."""
+        cutoff = (now if now is not None else time.time()) - STALE_LOG_AGE_S
+        out = []
+        for dirpath, dirnames, filenames in os.walk(self.repo_root):
+            dirnames[:] = [d for d in dirnames if d not in _CLEANUP_SKIP_DIRS]
+            for name in filenames:
+                stem = name
+                while stem and stem.rsplit(".", 1)[-1].isdigit() and "." in stem:
+                    stem = stem.rsplit(".", 1)[0]          # app.log.3 → app.log
+                if not stem.endswith(".log"):
+                    continue
+                path = Path(dirpath) / name
+                try:
+                    if path.stat().st_mtime < cutoff:
+                        out.append(path)
+                except OSError:
+                    continue
+        return out
+
+    def _cleanup_stale_files(self) -> int:
+        """Delete stale log files (see _stale_log_files).  Returns count removed."""
         removed = 0
         errors  = 0
-        for pattern in ("**/*.bak", "**/*.log"):
-            for f in self.repo_root.rglob(pattern.lstrip("**/")):
-                try:
-                    if f.stat().st_mtime < cutoff:
-                        f.unlink()
-                        removed += 1
-                        self.log.info("Deleted stale file: %s", f)
-                except Exception as exc:
-                    errors += 1
-                    self.log.warning("Could not delete %s: %s", f, exc)
+        for f in self._stale_log_files():
+            try:
+                f.unlink()
+                removed += 1
+                self.log.info("Deleted stale log: %s", f)
+            except Exception as exc:
+                errors += 1
+                self.log.warning("Could not delete %s: %s", f, exc)
         self.log.warning(
-            "Stale file cleanup: removed %d files, %d errors", removed, errors
+            "Stale log cleanup: removed %d files, %d errors", removed, errors
         )
-        return removed > 0 or errors == 0
+        return removed

@@ -12,11 +12,14 @@ Hot-swap guarantee
 ------------------
 - Module **references** already held by callers continue to work until
   they go out of scope.  New calls to ``import X`` get the fresh module.
-- Cython: re-cythonize the changed .pyx file only, then cc-compile and
-  reload the .so extension.
-- Rust (dex-oracle / tx-engine): ``cargo build --release`` the relevant
-  workspace member; the binary is swapped under a symlink so the kernel
-  receives SIGHUP (or a health check detects the new binary automatically).
+- Cython: rebuild via setup_cython.py.  A pure-Python module is reloaded
+  in-process; an already-loaded C extension CANNOT be re-initialised by
+  CPython, so it is reported in ``stats["restart_required"]`` instead of
+  pretending the reload worked.
+- Rust (dex-oracle / tx-engine): ``cargo build --release`` the crate and
+  atomically repoint ``<crate>/<crate>.live`` at the new binary.  A running
+  sidecar keeps its old binary until its supervisor restarts it, so the
+  crate is listed in ``stats["restart_required"]``.
 
 File-watcher
 ------------
@@ -51,13 +54,35 @@ def _mtime(path: Path) -> float:
         return 0.0
 
 
+#: Upper bound for one build command (cargo release builds can be slow).
+BUILD_TIMEOUT_S = 1800
+
+
 def _run(cmd: List[str], cwd: Optional[Path] = None) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        cmd,
-        cwd=str(cwd or _ROOT),
-        capture_output=True,
-        text=True,
-    )
+    """
+    Run a build command.  Never raises: a missing tool (e.g. no ``cargo`` on
+    PATH) or a timeout is reported as a failed CompletedProcess so the watch
+    loop survives it.
+    """
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=str(cwd or _ROOT),
+            capture_output=True,
+            text=True,
+            timeout=BUILD_TIMEOUT_S,
+        )
+    except FileNotFoundError as exc:
+        return subprocess.CompletedProcess(cmd, 127, "", f"command not found: {exc}")
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", f"timed out after {BUILD_TIMEOUT_S}s")
+    except OSError as exc:
+        return subprocess.CompletedProcess(cmd, 126, "", f"cannot execute: {exc}")
+
+
+def _is_extension_module(mod) -> bool:
+    origin = getattr(mod, "__file__", None) or ""
+    return origin.endswith((".so", ".pyd"))
 
 
 # ── Watch targets ─────────────────────────────────────────────────────────────
@@ -88,6 +113,8 @@ class _CythonRebuilder:
 
     def __init__(self, target: _WatchTarget) -> None:
         self._t = target
+        #: True when the new build can only take effect after a process restart.
+        self.restart_required = False
 
     def rebuild(self) -> bool:
         pyx = self._t.path
@@ -102,6 +129,16 @@ class _CythonRebuilder:
 
         # Step 2 — reload the Python extension
         mod_name = self._t.module
+        self.restart_required = False
+        if mod_name and mod_name in sys.modules and _is_extension_module(sys.modules[mod_name]):
+            # CPython cannot re-initialise an already-loaded C extension:
+            # importlib.reload() would silently keep running the OLD code.
+            self.restart_required = True
+            logger.warning(
+                "[cython] %s rebuilt, but a loaded C extension cannot be reloaded "
+                "in-process — restart the process to run the new build", mod_name,
+            )
+            return True
         if mod_name and mod_name in sys.modules:
             try:
                 importlib.invalidate_caches()
@@ -177,6 +214,8 @@ class HotSwapController:
         self._rust_rebuilders:   Dict[str, _RustRebuilder]    = {}
         self._running = False
         self._stats   = {"rebuilds": 0, "failures": 0}
+        #: Modules / sidecars rebuilt whose new code needs a process restart.
+        self._restart_required: Set[str] = set()
 
         self._register_defaults()
 
@@ -207,12 +246,30 @@ class HotSwapController:
             src_dir = crate_dir / "src"
             if not src_dir.is_dir():
                 continue
-            for rs_file in src_dir.glob("**/*.rs"):
-                t = _WatchTarget(path=rs_file, kind="rust", module="")
-                t.snapshot()
-                self._targets.append(t)
             self._rust_rebuilders[name] = _RustRebuilder(crate_dir, name)
+            self._discover_rust_files(name, snapshot=True)
             logger.debug("[hotswap] watching Rust crate: %s", name)
+
+    def _discover_rust_files(self, name: str, snapshot: bool) -> bool:
+        """
+        Register .rs files of crate *name* not yet watched.  With
+        ``snapshot=False`` (used while running) a newly created file counts
+        as a change.  Returns True if any new file was found.
+        """
+        rebuilder = self._rust_rebuilders.get(name)
+        if rebuilder is None:
+            return False
+        known = {t.path for t in self._targets}
+        found = False
+        for rs_file in (rebuilder._crate / "src").glob("**/*.rs"):
+            if rs_file in known:
+                continue
+            t = _WatchTarget(path=rs_file, kind="rust", module="")
+            if snapshot:
+                t.snapshot()
+            self._targets.append(t)
+            found = True
+        return found
 
     def add_cython_target(self, pyx_path: Path, module: str) -> None:
         """Register an additional .pyx file to watch."""
@@ -245,7 +302,11 @@ class HotSwapController:
 
     @property
     def stats(self) -> dict:
-        return {**self._stats, "targets": len(self._targets)}
+        return {
+            **self._stats,
+            "targets": len(self._targets),
+            "restart_required": sorted(self._restart_required),
+        }
 
     # ── Watch loop ────────────────────────────────────────────────────────────
 
@@ -256,27 +317,49 @@ class HotSwapController:
         last_change_at  = 0.0
 
         while self._running:
-            # Poll all targets
-            for t in self._targets:
-                if t.changed():
-                    if t.kind == "cython":
-                        pending_cython.add(t.path)
-                        logger.debug("[hotswap] change detected: %s", t.path.name)
-                    else:
-                        # For Rust: figure out which crate owns this file
-                        for name, rebuilder in self._rust_rebuilders.items():
-                            if str(t.path).startswith(str(rebuilder._crate)):
-                                pending_rust.add(name)
-                                break
-                    last_change_at = time.monotonic()
+            try:
+                last_change_at = await self._poll_once(
+                    pending_cython, pending_rust, last_change_at
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:     # never let one bad poll kill the watcher
+                logger.error("[hotswap] watch iteration failed: %s", exc)
+            await asyncio.sleep(self._interval)
 
-            # After 500ms of quiet, flush pending rebuilds
-            if (pending_cython or pending_rust) and (time.monotonic() - last_change_at) > 0.5:
+    async def _poll_once(
+        self,
+        pending_cython: Set[Path],
+        pending_rust: Set[str],
+        last_change_at: float,
+    ) -> float:
+        """One poll: detect changes, flush rebuilds after 500 ms of quiet."""
+        # Newly created Rust sources are part of the crate too.
+        for name in self._rust_rebuilders:
+            self._discover_rust_files(name, snapshot=False)
+
+        # Poll all targets
+        for t in self._targets:
+            if t.changed():
+                if t.kind == "cython":
+                    pending_cython.add(t.path)
+                    logger.debug("[hotswap] change detected: %s", t.path.name)
+                else:
+                    # For Rust: figure out which crate owns this file
+                    for name, rebuilder in self._rust_rebuilders.items():
+                        if t.path.is_relative_to(rebuilder._crate):
+                            pending_rust.add(name)
+                            break
+                last_change_at = time.monotonic()
+
+        # After 500ms of quiet, flush pending rebuilds
+        if (pending_cython or pending_rust) and (time.monotonic() - last_change_at) > 0.5:
+            try:
                 await self._flush_rebuilds(pending_cython, pending_rust)
+            finally:
                 pending_cython.clear()
                 pending_rust.clear()
-
-            await asyncio.sleep(self._interval)
+        return last_change_at
 
     async def _flush_rebuilds(
         self,
@@ -289,19 +372,34 @@ class HotSwapController:
         for path in cython_paths:
             rebuilder = self._cython_rebuilders.get(path)
             if rebuilder:
-                success = await loop.run_in_executor(None, rebuilder.rebuild)
-                self._stats["rebuilds"] += 1
-                if not success:
-                    self._stats["failures"] += 1
-                if self._on_rebuild:
-                    self._on_rebuild(rebuilder._t.module, success)
+                success = await self._safe_rebuild(loop, rebuilder.rebuild)
+                if success and rebuilder.restart_required:
+                    self._restart_required.add(rebuilder._t.module)
+                self._record(rebuilder._t.module, success)
 
         for name in rust_crates:
             rebuilder = self._rust_rebuilders.get(name)
             if rebuilder:
-                success = await loop.run_in_executor(None, rebuilder.rebuild)
-                self._stats["rebuilds"] += 1
-                if not success:
-                    self._stats["failures"] += 1
-                if self._on_rebuild:
-                    self._on_rebuild(name, success)
+                success = await self._safe_rebuild(loop, rebuilder.rebuild)
+                if success:
+                    # A running sidecar keeps its old binary until restarted.
+                    self._restart_required.add(name)
+                self._record(name, success)
+
+    @staticmethod
+    async def _safe_rebuild(loop, fn) -> bool:
+        try:
+            return bool(await loop.run_in_executor(None, fn))
+        except Exception as exc:
+            logger.error("[hotswap] rebuild raised: %s", exc)
+            return False
+
+    def _record(self, name: str, success: bool) -> None:
+        self._stats["rebuilds"] += 1
+        if not success:
+            self._stats["failures"] += 1
+        if self._on_rebuild:
+            try:
+                self._on_rebuild(name, success)
+            except Exception as exc:
+                logger.warning("[hotswap] on_rebuild callback failed: %s", exc)

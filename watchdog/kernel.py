@@ -34,7 +34,7 @@ from watchdog.agents.resource_agent import ResourceAgent
 from watchdog.agents.service_agent  import ServiceAgent
 from watchdog.agents.trade_agent    import TradeLoopAgent
 from watchdog.event_bus             import (
-    EventBus, EventSeverity, WatchdogEvent, event_bus,
+    EventBus, EventSeverity, EventType, WatchdogEvent, event_bus,
 )
 from watchdog.healing.actions       import HealEscalation, HealingStrategy, healing_strategy
 from watchdog.mind.sync             import SharedMind, shared_mind
@@ -44,6 +44,10 @@ logger = logging.getLogger("watchdog.kernel")
 
 _REPO_ROOT = Path(__file__).parent.parent
 
+_HEAL_OUTCOME_EVENTS = frozenset({
+    EventType.HEALING_STARTED, EventType.HEALING_SUCCESS, EventType.HEALING_FAILED,
+})
+
 # ── Sidecar binary paths ──────────────────────────────────────────────────────
 _DEX_ORACLE_BIN = _REPO_ROOT / "dex-oracle" / "target" / "release" / "dex-oracle"
 _TX_ENGINE_BIN  = _REPO_ROOT / "tx-engine"  / "target" / "release" / "tx-engine"
@@ -52,7 +56,15 @@ _TX_ENGINE_BIN  = _REPO_ROOT / "tx-engine"  / "target" / "release" / "tx-engine"
 _DB_PATHS = [
     _REPO_ROOT / "aureon_memory.db",
     _REPO_ROOT / "aureon_persistence.db",
+    _REPO_ROOT / "aureon_state.db",
 ]
+
+
+def _hosted_in_api_process() -> bool:
+    """True when this process is the AUREON API (``uvicorn main:app``)."""
+    import sys
+    main_mod = sys.modules.get("main")
+    return main_mod is not None and hasattr(main_mod, "app")
 
 
 class WatchdogKernel:
@@ -157,6 +169,7 @@ class WatchdogKernel:
         """Connect every registered agent to the shared mind."""
         for agent in self.registry:
             agent.mind = self.mind.connect(agent.agent_id)
+            agent.self_heal = False      # healing goes through _on_event's gates
         logger.info(
             "SharedMind wired: %d agents connected (%d shards)",
             len(self.registry), len(self.registry),
@@ -174,6 +187,10 @@ class WatchdogKernel:
           3. Agent.heal()
         """
         if event.severity != EventSeverity.CRITICAL:
+            return
+        # Outcome reports of a heal are not new failures — healing them
+        # would loop (HEALING_FAILED → heal → HEALING_FAILED …).
+        if event.event_type in _HEAL_OUTCOME_EVENTS:
             return
 
         self._critical_count += 1
@@ -218,8 +235,10 @@ class WatchdogKernel:
             "Healing %s (attempt #%d): %s",
             event.agent_id, action.attempt_no, event.message,
         )
+        # _try_heal publishes HEALING_STARTED/outcome events, marks the
+        # agent "healing" in the shared mind and never raises.
         try:
-            success = await agent.heal(event)
+            success = await agent._try_heal(event)
         except Exception as exc:
             logger.error("heal() raised for %s: %s", event.agent_id, exc)
             success = False
@@ -333,22 +352,34 @@ class WatchdogKernel:
         logger.info("Registered %d ProcessAgents", len(sidecars))
 
     def _register_service_agents(self) -> None:
+        # main:app is served on API_PORT (8010 in the Dockerfile, the shell
+        # launchers and kernel/watchdog_kernel.py).  When this watchdog runs
+        # INSIDE that API process it must not "restart" its own host — that
+        # would only spawn a duplicate server; kernel/watchdog_kernel.py is
+        # the process that restarts the API.
+        api_port = int(os.getenv("API_PORT", "8010"))
+        srv_port = int(os.getenv("AUREON_SERVER_PORT", "8010"))
         services = [
             {
                 "name":         "aureon-api",
                 "host":         "127.0.0.1",
-                "port":         8000,
+                "port":         api_port,
                 "entry_module": "main:app",
                 "health_path":  "/health",
-            },
-            {
-                "name":         "aureon-server",
-                "host":         "127.0.0.1",
-                "port":         8010,
-                "entry_module": "aureon_server:app",
-                "health_path":  "/health",
+                "auto_restart": self._auto_restart and not _hosted_in_api_process(),
             },
         ]
+        if srv_port != api_port:
+            # aureon_server.py is an alternative server; it can only be
+            # watched when it is configured on a different port.
+            services.append({
+                "name":         "aureon-server",
+                "host":         "127.0.0.1",
+                "port":         srv_port,
+                "entry_module": "aureon_server:app",
+                "health_path":  "/health",
+                "auto_restart": self._auto_restart,
+            })
         for cfg in services:
             agent = ServiceAgent(
                 name         = cfg["name"],
@@ -358,7 +389,7 @@ class WatchdogKernel:
                 health_path  = cfg["health_path"],
                 bus          = self.bus,
                 interval     = self._svc_interval,
-                auto_restart = self._auto_restart,
+                auto_restart = cfg["auto_restart"],
             )
             self.registry.register(agent)
         logger.info("Registered %d ServiceAgents", len(services))

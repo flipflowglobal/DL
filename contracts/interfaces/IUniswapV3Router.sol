@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
+pragma solidity >=0.8.20 <0.10.0;
 
+/// @notice Uniswap SwapRouter02 (IV3SwapRouter) — its ExactInput* structs have
+///         NO deadline field. The original SwapRouter
+///         (0xE592427A0AEce92De3Edee1F18E0157C05861564) uses a different struct
+///         layout with `deadline`; do not use this interface against it.
 interface IUniswapV3SwapRouter {
     struct ExactInputSingleParams {
         address tokenIn;

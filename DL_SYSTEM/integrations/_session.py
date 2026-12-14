@@ -21,6 +21,12 @@ def run_login_session(
     after_login_url: Optional[str] = None,
     agent_factory: Optional[Callable[[], Any]] = None,
 ) -> Dict[str, Any]:
+    """
+    Sign in to *platform* and optionally open *after_login_url*.
+
+    Returns a dict with ``status`` one of ``skipped`` (no credentials),
+    ``logged_in`` or ``error`` (with an ``error`` message). Never raises.
+    """
     base: Dict[str, Any] = {"platform": platform, "quests_completed": 0}
     if not email or not password:
         return {**base, "status": "skipped",
@@ -46,4 +52,7 @@ def run_login_session(
         return {**base, "status": "error", "error": str(exc)}
     finally:
         if agent is not None:
-            agent.close()
+            try:
+                agent.close()
+            except Exception:  # noqa: BLE001 — cleanup must not mask the result
+                pass

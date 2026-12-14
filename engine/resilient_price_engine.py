@@ -188,7 +188,10 @@ class ResilientPriceEngine:
             prices["kalman_filtered"] = round(filtered_price, 4)
         except ImportError as exc:
             logger.debug("Kalman filter unavailable: %s", exc)
-        except (StopIteration, TypeError, ValueError, AttributeError) as exc:
+        except Exception as exc:
+            # get_prices() promises never to raise: a numerical failure in the
+            # optional smoother (e.g. a non-PD covariance) must not discard
+            # the real venue prices already fetched.
             logger.debug("Kalman filter update skipped: %s", exc)
         return prices
 
@@ -226,6 +229,9 @@ class ResilientPriceEngine:
                 if prices:
                     self._cb_rust.record_success()
                     return prices
+            # Answered, but with no usable price — same as a failure for
+            # the breaker, otherwise its latency is paid every cycle.
+            self._cb_rust.record_failure()
         except Exception as exc:
             logger.debug("Rust layer failed: %s", exc)
             self._cb_rust.record_failure()
@@ -313,29 +319,20 @@ class ResilientPriceEngine:
 
         try:
             self._ensure_cache()
+            from engine.market_data import MarketData, _parse_coingecko
+            market = MarketData()
             if self._cache:
-                def _fetch():
-                    import requests
-                    resp = requests.get(
-                        "https://api.coingecko.com/api/v3/simple/price"
-                        "?ids=ethereum&vs_currencies=usd",
-                        timeout=5
-                    )
-                    resp.raise_for_status()
-                    return float(resp.json()["ethereum"]["usd"])
-
                 loop  = asyncio.get_running_loop()
-                # get_or_none: never the configured FALLBACK_ETH_PRICE
-                price = await loop.run_in_executor(None, self._cache.get_or_none, _fetch)
+                # get_or_none: never the configured FALLBACK_ETH_PRICE.
+                # MarketData._fetch honours COINGECKO_BASE_URL and rejects
+                # non-positive / malformed responses.
+                price = await loop.run_in_executor(None, self._cache.get_or_none, market._fetch)
             else:
                 # No cache available — raw async call
                 async with httpx.AsyncClient(timeout=5) as client:
-                    resp  = await client.get(
-                        "https://api.coingecko.com/api/v3/simple/price"
-                        "?ids=ethereum&vs_currencies=usd"
-                    )
+                    resp  = await client.get(market.COINGECKO_URL)
                     resp.raise_for_status()
-                    price = float(resp.json()["ethereum"]["usd"])
+                    price = _parse_coingecko(resp.json())
 
             if price and price > 0:
                 self._cb_gecko.record_success()

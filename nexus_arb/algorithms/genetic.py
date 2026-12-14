@@ -53,9 +53,17 @@ class DifferentialEvolution:
         tol:      float = 1e-8,
         seed:     Optional[int] = None,
     ) -> None:
+        if not bounds:
+            raise ValueError("bounds must be non-empty")
+        if any(not (lo < hi) for lo, hi in bounds):
+            raise ValueError("each bound must satisfy lo < hi")
+        if strategy not in ("rand1bin", "best1bin"):
+            raise ValueError(f"unknown strategy {strategy!r}")
         self.bounds   = bounds
         self.dim      = len(bounds)
         self.pop_size = pop_size or max(10, 5 * self.dim)
+        if self.pop_size < 4:
+            raise ValueError("pop_size must be >= 4 (DE needs 3 distinct donors)")
         self.max_iter = max_iter
         self.strategy = strategy
         self.tol      = tol
@@ -105,7 +113,11 @@ class DifferentialEvolution:
 
             for i in range(self.pop_size):
                 # Adaptive F, CR
-                F  = np.clip(self._rng.standard_cauchy() * 0.1 + self._mu_F, 0, 2)
+                # JADE: F ~ Cauchy(μ_F, 0.1), regenerated while F ≤ 0, truncated at 1
+                F = 0.0
+                while F <= 0.0:
+                    F = self._rng.standard_cauchy() * 0.1 + self._mu_F
+                F = min(F, 1.0)
                 CR = np.clip(self._rng.normal(self._mu_CR, 0.1), 0, 1)
 
                 # Mutation

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import sqlite3
 import time
 from pathlib import Path
 from typing import Optional
@@ -27,6 +28,11 @@ from watchdog.event_bus import EventBus, EventSeverity, EventType, WatchdogEvent
 logger = logging.getLogger("watchdog.agent.db")
 
 SIZE_WARN_MB = 50.0     # warn if DB grows beyond this
+
+
+def _is_transient(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
 
 
 class DatabaseAgent(WatchdogAgent):
@@ -68,17 +74,25 @@ class DatabaseAgent(WatchdogAgent):
         if len(self._size_samples) > 10:
             self._size_samples.pop(0)
 
-        if size_mb > SIZE_WARN_MB:
-            return self._make_event(
-                EventType.DB_OK,
-                EventSeverity.WARNING,
-                f"Database is large: {size_mb:.1f} MB — consider archiving old records",
-                details={"size_mb": round(size_mb, 2)},
-            )
-
-        # ── 3. Integrity check ─────────────────────────────────────────────────
+        # ── 3. Integrity check (always — a large DB can be corrupt too) ────────
         try:
             result = await self._integrity_check()
+        except sqlite3.OperationalError as exc:
+            # "database is locked" / busy is a live writer, not corruption —
+            # never quarantine a healthy database for it.
+            if _is_transient(exc):
+                return self._make_event(
+                    EventType.DB_OK,
+                    EventSeverity.WARNING,
+                    f"integrity_check deferred (transient): {exc}",
+                    details={"size_mb": round(size_mb, 2)},
+                )
+            return self._make_event(
+                EventType.DB_CORRUPT,
+                EventSeverity.CRITICAL,
+                f"integrity_check raised: {exc}",
+                details={"size_mb": round(size_mb, 2)},
+            )
         except Exception as exc:
             return self._make_event(
                 EventType.DB_CORRUPT,
@@ -95,6 +109,14 @@ class DatabaseAgent(WatchdogAgent):
                 details={"size_mb": round(size_mb, 2), "result": result},
             )
 
+        if size_mb > SIZE_WARN_MB:
+            return self._make_event(
+                EventType.DB_OK,
+                EventSeverity.WARNING,
+                f"Database is large: {size_mb:.1f} MB — consider archiving old records",
+                details={"size_mb": round(size_mb, 2)},
+            )
+
         return self._make_event(
             EventType.DB_OK,
             EventSeverity.INFO,
@@ -104,10 +126,13 @@ class DatabaseAgent(WatchdogAgent):
 
     async def _integrity_check(self) -> str:
         """Run PRAGMA integrity_check. Returns 'ok' or the error message."""
-        async with aiosqlite.connect(str(self.db_path)) as db:
+        async with aiosqlite.connect(str(self.db_path), timeout=5.0) as db:
             async with db.execute("PRAGMA integrity_check") as cur:
-                row = await cur.fetchone()
-                return row[0] if row else "no_result"
+                rows = await cur.fetchall()
+        if not rows:
+            return "no_result"
+        msgs = [str(r[0]) for r in rows]
+        return "ok" if msgs == ["ok"] else "; ".join(msgs[:5])
 
     # ── Heal ──────────────────────────────────────────────────────────────────
 
@@ -131,10 +156,16 @@ class DatabaseAgent(WatchdogAgent):
         except Exception as exc:
             self.log.error("VACUUM failed: %s", exc)
 
-        # Step 2: Back up the corrupt file and delete it so the module recreates it
+        # Step 2: Back up the corrupt file (and its WAL/SHM/journal siblings,
+        # which belong to the same database state) so the owner recreates it.
         try:
-            bak = self.db_path.with_suffix(f".corrupt_{int(time.time())}.bak")
+            stamp = int(time.time())
+            bak = self.db_path.with_suffix(f".corrupt_{stamp}.bak")
             shutil.move(str(self.db_path), str(bak))
+            for suffix in ("-wal", "-shm", "-journal"):
+                side = Path(str(self.db_path) + suffix)
+                if side.exists():
+                    shutil.move(str(side), str(bak) + suffix)
             self.log.critical(
                 "Corrupt DB moved to %s — module will recreate on next init_db()", bak.name
             )

@@ -25,7 +25,7 @@ CLI:
 from __future__ import annotations
 import argparse
 import json
-import os
+import logging
 import shutil
 import subprocess
 import sys
@@ -33,6 +33,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+
+_log = logging.getLogger("hinsdale")
 
 # ── Location of the Rust binary ────────────────────────────────────────────
 _HERE       = Path(__file__).parent
@@ -339,34 +341,125 @@ def _parse_report(data: dict) -> HinsdaleReport:
 # (used when Rust binary not compiled yet — basic disasm only)
 # ══════════════════════════════════════════════════════════════════════════════
 
-_MNEMONICS: dict[int, str] = {
-    0x00:"STOP", 0x01:"ADD", 0x02:"MUL", 0x03:"SUB", 0x04:"DIV",
-    0x05:"SDIV", 0x06:"MOD", 0x08:"ADDMOD", 0x09:"MULMOD", 0x0a:"EXP",
-    0x10:"LT", 0x11:"GT", 0x14:"EQ", 0x15:"ISZERO",
-    0x16:"AND", 0x17:"OR", 0x18:"XOR", 0x19:"NOT",
-    0x1b:"SHL", 0x1c:"SHR", 0x1d:"SAR",
-    0x20:"KECCAK256",
-    0x30:"ADDRESS", 0x31:"BALANCE", 0x33:"CALLER", 0x34:"CALLVALUE",
-    0x35:"CALLDATALOAD", 0x36:"CALLDATASIZE", 0x38:"CODESIZE",
-    0x39:"CODECOPY", 0x3d:"RETURNDATASIZE", 0x3e:"RETURNDATACOPY",
-    0x3f:"EXTCODEHASH",
-    0x40:"BLOCKHASH", 0x42:"TIMESTAMP", 0x43:"NUMBER",
-    0x46:"CHAINID", 0x47:"SELFBALANCE", 0x48:"BASEFEE",
-    0x50:"POP", 0x51:"MLOAD", 0x52:"MSTORE", 0x53:"MSTORE8",
-    0x54:"SLOAD", 0x55:"SSTORE",
-    0x56:"JUMP", 0x57:"JUMPI", 0x58:"PC", 0x59:"MSIZE",
-    0x5a:"GAS", 0x5b:"JUMPDEST", 0x5c:"TLOAD", 0x5d:"TSTORE",
-    0x5e:"MCOPY", 0x5f:"PUSH0",
-    0xf0:"CREATE", 0xf1:"CALL", 0xf2:"CALLCODE", 0xf3:"RETURN",
-    0xf4:"DELEGATECALL", 0xf5:"CREATE2", 0xfa:"STATICCALL",
-    0xfd:"REVERT", 0xfe:"INVALID", 0xff:"SELFDESTRUCT",
-    0xa0:"LOG0", 0xa1:"LOG1", 0xa2:"LOG2", 0xa3:"LOG3", 0xa4:"LOG4",
+# opcode -> (mnemonic, stack_in, stack_out)   (Cancun opcode set)
+_OPCODES: dict[int, tuple[str, int, int]] = {
+    0x00: ("STOP", 0, 0), 0x01: ("ADD", 2, 1), 0x02: ("MUL", 2, 1),
+    0x03: ("SUB", 2, 1), 0x04: ("DIV", 2, 1), 0x05: ("SDIV", 2, 1),
+    0x06: ("MOD", 2, 1), 0x07: ("SMOD", 2, 1), 0x08: ("ADDMOD", 3, 1),
+    0x09: ("MULMOD", 3, 1), 0x0a: ("EXP", 2, 1), 0x0b: ("SIGNEXTEND", 2, 1),
+    0x10: ("LT", 2, 1), 0x11: ("GT", 2, 1), 0x12: ("SLT", 2, 1),
+    0x13: ("SGT", 2, 1), 0x14: ("EQ", 2, 1), 0x15: ("ISZERO", 1, 1),
+    0x16: ("AND", 2, 1), 0x17: ("OR", 2, 1), 0x18: ("XOR", 2, 1),
+    0x19: ("NOT", 1, 1), 0x1a: ("BYTE", 2, 1), 0x1b: ("SHL", 2, 1),
+    0x1c: ("SHR", 2, 1), 0x1d: ("SAR", 2, 1),
+    0x20: ("KECCAK256", 2, 1),
+    0x30: ("ADDRESS", 0, 1), 0x31: ("BALANCE", 1, 1), 0x32: ("ORIGIN", 0, 1),
+    0x33: ("CALLER", 0, 1), 0x34: ("CALLVALUE", 0, 1), 0x35: ("CALLDATALOAD", 1, 1),
+    0x36: ("CALLDATASIZE", 0, 1), 0x37: ("CALLDATACOPY", 3, 0), 0x38: ("CODESIZE", 0, 1),
+    0x39: ("CODECOPY", 3, 0), 0x3a: ("GASPRICE", 0, 1), 0x3b: ("EXTCODESIZE", 1, 1),
+    0x3c: ("EXTCODECOPY", 4, 0), 0x3d: ("RETURNDATASIZE", 0, 1),
+    0x3e: ("RETURNDATACOPY", 3, 0), 0x3f: ("EXTCODEHASH", 1, 1),
+    0x40: ("BLOCKHASH", 1, 1), 0x41: ("COINBASE", 0, 1), 0x42: ("TIMESTAMP", 0, 1),
+    0x43: ("NUMBER", 0, 1), 0x44: ("PREVRANDAO", 0, 1), 0x45: ("GASLIMIT", 0, 1),
+    0x46: ("CHAINID", 0, 1), 0x47: ("SELFBALANCE", 0, 1), 0x48: ("BASEFEE", 0, 1),
+    0x49: ("BLOBHASH", 1, 1), 0x4a: ("BLOBBASEFEE", 0, 1),
+    0x50: ("POP", 1, 0), 0x51: ("MLOAD", 1, 1), 0x52: ("MSTORE", 2, 0),
+    0x53: ("MSTORE8", 2, 0), 0x54: ("SLOAD", 1, 1), 0x55: ("SSTORE", 2, 0),
+    0x56: ("JUMP", 1, 0), 0x57: ("JUMPI", 2, 0), 0x58: ("PC", 0, 1),
+    0x59: ("MSIZE", 0, 1), 0x5a: ("GAS", 0, 1), 0x5b: ("JUMPDEST", 0, 0),
+    0x5c: ("TLOAD", 1, 1), 0x5d: ("TSTORE", 2, 0), 0x5e: ("MCOPY", 3, 0),
+    0x5f: ("PUSH0", 0, 1),
+    0xa0: ("LOG0", 2, 0), 0xa1: ("LOG1", 3, 0), 0xa2: ("LOG2", 4, 0),
+    0xa3: ("LOG3", 5, 0), 0xa4: ("LOG4", 6, 0),
+    0xf0: ("CREATE", 3, 1), 0xf1: ("CALL", 7, 1), 0xf2: ("CALLCODE", 7, 1),
+    0xf3: ("RETURN", 2, 0), 0xf4: ("DELEGATECALL", 6, 1), 0xf5: ("CREATE2", 4, 1),
+    0xfa: ("STATICCALL", 6, 1), 0xfd: ("REVERT", 2, 0), 0xfe: ("INVALID", 0, 0),
+    0xff: ("SELFDESTRUCT", 1, 0),
 }
-for _i in range(1, 17):
-    _MNEMONICS[0x7f + _i] = f"DUP{_i}"
-    _MNEMONICS[0x8f + _i] = f"SWAP{_i}"
 for _i in range(1, 33):
-    _MNEMONICS[0x5f + _i] = f"PUSH{_i}"
+    _OPCODES[0x5f + _i] = (f"PUSH{_i}", 0, 1)
+for _i in range(1, 17):
+    _OPCODES[0x7f + _i] = (f"DUP{_i}", _i, _i + 1)
+    _OPCODES[0x8f + _i] = (f"SWAP{_i}", _i + 1, _i + 1)
+
+# Backwards-compatible name -> mnemonic view
+_MNEMONICS: dict[int, str] = {op: v[0] for op, v in _OPCODES.items()}
+
+
+def _category(op: int) -> str:
+    if 0x5f <= op <= 0x9f or op == 0x50:
+        return "STACK"
+    if op in (0x56, 0x57, 0x58, 0x5b, 0x00, 0xf3, 0xfd, 0xfe):
+        return "FLOW"
+    if op in (0x54, 0x55, 0x5c, 0x5d):
+        return "STORAGE"
+    if op in (0x51, 0x52, 0x53, 0x59, 0x5e):
+        return "MEMORY"
+    if op in (0xf0, 0xf1, 0xf2, 0xf4, 0xf5, 0xfa, 0xff):
+        return "SYSTEM"
+    if 0xa0 <= op <= 0xa4:
+        return "LOG"
+    if 0x30 <= op <= 0x4a:
+        return "ENV"
+    if op <= 0x20:
+        return "ARITH"
+    return "MISC"
+
+
+# Well-known 4-byte selectors (keccak256 of the canonical signature).
+_KNOWN_SELECTORS: dict[int, str] = {
+    0x18160ddd: "totalSupply()",
+    0x70a08231: "balanceOf(address)",
+    0xa9059cbb: "transfer(address,uint256)",
+    0x095ea7b3: "approve(address,uint256)",
+    0x23b872dd: "transferFrom(address,address,uint256)",
+    0xdd62ed3e: "allowance(address,address)",
+    0x06fdde03: "name()",
+    0x95d89b41: "symbol()",
+    0x313ce567: "decimals()",
+    0x6352211e: "ownerOf(uint256)",
+    0x42842e0e: "safeTransferFrom(address,address,uint256)",
+    0xb88d4fde: "safeTransferFrom(address,address,uint256,bytes)",
+    0xa22cb465: "setApprovalForAll(address,bool)",
+    0xe985e9c5: "isApprovedForAll(address,address)",
+    0x081812fc: "getApproved(uint256)",
+    0x01ffc9a7: "supportsInterface(bytes4)",
+    0x8da5cb5b: "owner()",
+    0xf2fde38b: "transferOwnership(address)",
+    0x715018a6: "renounceOwnership()",
+    0x1b11d0ff: "executeOperation(address,uint256,uint256,address,bytes)",
+    0x42b0b77c: "flashLoanSimple(address,address,uint256,bytes,uint16)",
+}
+
+_ERC20_CORE = {0x18160ddd, 0x70a08231, 0xa9059cbb, 0x095ea7b3, 0x23b872dd, 0xdd62ed3e}
+_ERC721_CORE = {0x70a08231, 0x6352211e, 0x42842e0e, 0xa22cb465, 0xe985e9c5}
+
+# EIP-1167 minimal proxy runtime prefix and EIP-1967 implementation slot.
+_EIP1167_PREFIX = bytes.fromhex("363d3d373d3d3d363d73")
+_EIP1967_IMPL_SLOT = 0x360894A13BA1A3210667C828492DB98DCA3E2076CC3735A920A3CA505D382BBC
+
+
+def split_metadata(bytecode: bytes) -> tuple[bytes, Optional[str]]:
+    """
+    Strip the solc CBOR metadata trailer (last 2 bytes = its length) and
+    return (code, solc_version or None). Bytecode without a recognisable
+    trailer is returned unchanged.
+    """
+    if len(bytecode) < 4:
+        return bytecode, None
+    n = int.from_bytes(bytecode[-2:], "big")
+    if n == 0 or n + 2 > len(bytecode):
+        return bytecode, None
+    cbor = bytecode[-2 - n:-2]
+    # CBOR map header (a1..a5) and a known key: "ipfs" / "bzzr0" / "bzzr1" / "solc"
+    if not (0xa1 <= cbor[0] <= 0xa5 and (b"ipfs" in cbor or b"bzzr" in cbor or b"solc" in cbor)):
+        return bytecode, None
+    version = None
+    idx = cbor.find(b"\x64solc\x43")   # text(4) "solc" -> bytes(3) major.minor.patch
+    if idx >= 0 and idx + 9 <= len(cbor):
+        maj, mnr, pat = cbor[idx + 6: idx + 9]
+        version = f"{maj}.{mnr}.{pat}"
+    return bytecode[:-2 - n], version
 
 
 def _py_disassemble(bytecode: bytes) -> list[Instruction]:
@@ -374,76 +467,119 @@ def _py_disassemble(bytecode: bytes) -> list[Instruction]:
     i = 0
     while i < len(bytecode):
         b = bytecode[i]
-        mn = _MNEMONICS.get(b, f"UNKNOWN_{b:02x}")
+        mn, s_in, s_out = _OPCODES.get(b, (f"UNKNOWN_{b:02x}", 0, 0))
         push_n = b - 0x5f if 0x60 <= b <= 0x7f else 0
         imm_bytes = bytecode[i+1 : i+1+push_n] if push_n else b""
         imm_hex  = imm_bytes.hex() if imm_bytes else None
-        imm_int  = int.from_bytes(imm_bytes, "big") if imm_bytes and len(imm_bytes) <= 8 else None
+        imm_int  = int.from_bytes(imm_bytes, "big") if imm_bytes else None
         instrs.append(Instruction(
             offset=i, opcode=b, mnemonic=mn,
             imm=imm_hex, imm_u256=imm_int,
-            category="STACK" if 0x60 <= b <= 0x9f else
-                      "FLOW"  if b in (0x56,0x57,0x58,0x5b) else
-                      "STORAGE" if b in (0x54,0x55) else "MISC",
-            stack_in=0, stack_out=1 if push_n or b == 0x5f else 0,
+            category=_category(b),
+            stack_in=s_in, stack_out=s_out,
         ))
         i += 1 + push_n
     return instrs
 
 
+def _find_selectors(instrs: list[Instruction]) -> list[int]:
+    """
+    Solidity/Vyper dispatcher pattern: PUSH3/PUSH4 <selector> … EQ … JUMPI.
+    (Selectors with a leading zero byte are emitted as PUSH3.)
+    """
+    found: list[int] = []
+    seen: set[int] = set()
+    for i, ins in enumerate(instrs):
+        if ins.opcode in (0x62, 0x63) and ins.imm_u256 is not None:
+            nearby = instrs[i + 1:i + 6]
+            if any(x.opcode == 0x14 for x in nearby) and any(x.opcode == 0x57 for x in nearby):
+                if ins.imm_u256 not in seen:
+                    seen.add(ins.imm_u256)
+                    found.append(i)
+    return found
+
+
+_SEVERITY_WEIGHT = {"Critical": 40, "High": 25, "Medium": 10, "Low": 5, "Info": 0}
+
+
 def _py_fallback(bytecode: bytes) -> HinsdaleReport:
-    """Pure Python fallback — disasm + basic sig detection only."""
+    """
+    Pure Python fallback: real disassembly (stack effects, categories),
+    dispatcher selector recovery, opcode-level security flags, proxy and
+    token-standard detection. No CFG / decompilation — those need the Rust
+    binary, and the report says so instead of inventing them.
+    """
     t0 = time.monotonic()
-    instrs = _py_disassemble(bytecode)
+    code, solc_version = split_metadata(bytecode)
+    instrs = _py_disassemble(code)
     jumpdests = [x.offset for x in instrs if x.opcode == 0x5b]
+    ops = {x.opcode for x in instrs}
 
     disasm = Disassembly(
         instructions=instrs, jumpdests=jumpdests,
         total_bytes=len(bytecode), instruction_count=len(instrs),
     )
 
-    # Basic selector scan (PUSH4 followed by EQ + JUMPI)
     functions = []
-    for i, ins in enumerate(instrs):
-        if ins.opcode == 0x63 and ins.imm_u256 is not None:
-            sel = ins.imm_u256
-            nearby = instrs[i+1:i+6]
-            if any(x.opcode == 0x14 for x in nearby) and any(x.opcode == 0x57 for x in nearby):
-                functions.append(FunctionSig(
-                    selector=f"0x{sel:08x}", offset=ins.offset,
-                    known_name=None, signature=None,
-                ))
+    for idx in _find_selectors(instrs):
+        ins = instrs[idx]
+        sel = ins.imm_u256
+        known = _KNOWN_SELECTORS.get(sel)
+        functions.append(FunctionSig(
+            selector=f"0x{sel:08x}", offset=ins.offset,
+            known_name=known.split("(")[0] if known else None, signature=known,
+        ))
+    selector_set = {int(f.selector, 16) for f in functions}
 
     sigs = SignatureReport(
         functions=functions,
         selector_count=len(functions),
-        resolved_count=0,
+        resolved_count=sum(1 for f in functions if f.signature),
     )
 
+    has_sd = 0xff in ops
+    has_dc = 0xf4 in ops
+    has_origin = 0x32 in ops
+    has_callcode = 0xf2 in ops
     findings = []
-    has_sd = any(x.opcode == 0xff for x in instrs)
-    has_dc = any(x.opcode == 0xf4 for x in instrs)
+
+    def _first(op: int) -> Optional[int]:
+        return next((x.offset for x in instrs if x.opcode == op), None)
+
     if has_sd:
-        findings.append(Finding(
-            id="SELFDESTRUCT", title="SELFDESTRUCT", severity="Critical",
-            offset=None, description="Contract can self-destruct",
-        ))
+        findings.append(Finding("SELFDESTRUCT", "SELFDESTRUCT", "Critical", _first(0xff),
+                                "Contract contains SELFDESTRUCT"))
     if has_dc:
-        findings.append(Finding(
-            id="DELEGATECALL", title="DELEGATECALL", severity="High",
-            offset=None, description="DELEGATECALL present",
-        ))
+        findings.append(Finding("DELEGATECALL", "DELEGATECALL", "High", _first(0xf4),
+                                "DELEGATECALL present — callee code runs with this contract's storage"))
+    if has_callcode:
+        findings.append(Finding("CALLCODE", "CALLCODE", "High", _first(0xf2),
+                                "Deprecated CALLCODE present"))
+    if has_origin:
+        findings.append(Finding("TX_ORIGIN", "tx.origin use", "Medium", _first(0x32),
+                                "ORIGIN opcode present — tx.origin auth is phishable"))
 
     security = SecurityReport(
         findings=findings,
         has_selfdestruct=has_sd,
         has_delegatecall=has_dc,
-        has_create2=any(x.opcode == 0xf5 for x in instrs),
-        has_tx_origin=False,
-        has_timestamp_dep=any(x.opcode == 0x42 for x in instrs),
+        has_create2=0xf5 in ops,
+        has_tx_origin=has_origin,
+        has_timestamp_dep=0x42 in ops,
+        # Reentrancy / unchecked-return need data-flow analysis (Rust backend).
         has_reenter_risk=False,
         has_unchecked_ret=False,
-        risk_score=min(len(findings) * 15, 100),
+        risk_score=min(sum(_SEVERITY_WEIGHT.get(f.severity, 0) for f in findings), 100),
+    )
+
+    # Creation (init) code copies the runtime with CODECOPY and RETURNs it
+    # before the first INVALID separator; runtime code does not.
+    first_invalid = next((k for k, x in enumerate(instrs) if x.opcode == 0xfe), len(instrs))
+    head = {x.opcode for x in instrs[:first_invalid]}
+    is_init = 0x39 in head and 0xf3 in head and first_invalid < len(instrs)
+
+    is_proxy = code.startswith(_EIP1167_PREFIX) or (
+        has_dc and any(x.imm_u256 == _EIP1967_IMPL_SLOT for x in instrs if x.opcode == 0x7f)
     )
 
     elapsed_ms = (time.monotonic() - t0) * 1000
@@ -451,16 +587,20 @@ def _py_fallback(bytecode: bytes) -> HinsdaleReport:
     return HinsdaleReport(
         metadata=Metadata(
             bytecode_len=len(bytecode),
-            is_runtime=len(bytecode) > 2 and bytecode[0] == 0x60 and bytecode[1] == 0x80,
-            solc_version_hint=None, is_proxy=False,
-            is_erc20_like=False, is_erc721_like=False,
+            is_runtime=not is_init,
+            solc_version_hint=solc_version,
+            is_proxy=is_proxy,
+            is_erc20_like=_ERC20_CORE <= selector_set,
+            is_erc721_like=_ERC721_CORE <= selector_set,
         ),
         disassembly=disasm,
+        # Only the JUMPDEST count is known without CFG construction.
         cfg_summary=CfgSummary(0, 0, len(jumpdests)),
         signatures=sigs,
         security=security,
         decompiled=DecompiledOutput(
-            "// [Python fallback — compile Rust binary for full output]", [], []
+            "// [Python fallback — no decompilation; build the Rust binary "
+            "(cargo build --release in hinsdale/) for CFG and pseudo-source]", [], []
         ),
         elapsed_ms=elapsed_ms,
         raw={},
@@ -529,21 +669,33 @@ class Hinsdale:
             return self.analyze(p.read_bytes())
 
     def _run_rust(self, raw: bytes) -> HinsdaleReport:
-        hex_str = raw.hex()
-        cmd = [self._binary, hex_str]
+        """
+        Run hinsdale-cli with --json, passing the hex on stdin (argv would
+        hit the OS argument-length limit on large contracts). Both the repo's
+        CLI (JSON by default, ignores unknown flags) and the packaged CLI
+        (text by default, JSON with --json) accept this form.
+        If the binary is missing or its output is not a parsable JSON report,
+        the pure-Python analyser is used and a warning is logged.
+        """
         try:
             result = subprocess.run(
-                cmd,
+                [self._binary, "--json"],
+                input=raw.hex(),
                 capture_output=True,
                 text=True,
                 timeout=120,
             )
-            if result.returncode != 0:
-                raise RuntimeError(result.stderr)
-            data = json.loads(result.stdout)
-            return _parse_report(data)
         except FileNotFoundError:
             self._using_rust = False
+            return _py_fallback(raw)
+        if result.returncode != 0:
+            raise RuntimeError(f"hinsdale-cli failed (exit {result.returncode}): "
+                               f"{result.stderr.strip()[:500]}")
+        try:
+            return _parse_report(json.loads(result.stdout))
+        except (ValueError, KeyError, TypeError) as exc:
+            _log.warning("hinsdale-cli output is not a JSON report (%s) — "
+                         "using the Python analyser", exc)
             return _py_fallback(raw)
 
     def disasm(self, bytecode: str | bytes) -> list[Instruction]:
@@ -580,9 +732,14 @@ def _cli():
     elif args.hex:
         r = h.analyze(args.hex)
     else:
-        import sys as _sys
-        raw = _sys.stdin.buffer.read()
-        r = h.analyze(raw.hex())
+        raw = sys.stdin.buffer.read()
+        text = raw.strip()
+        try:
+            # stdin may carry hex text (e.g. `cat x.bin-runtime | …`) or raw bytes
+            decoded = text.decode("ascii").removeprefix("0x")
+            r = h.analyze(bytes.fromhex(decoded))
+        except (UnicodeDecodeError, ValueError):
+            r = h.analyze(raw)
 
     if args.json:
         print(json.dumps(r.raw, indent=2))

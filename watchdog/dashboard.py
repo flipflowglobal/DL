@@ -27,7 +27,7 @@ from collections import deque
 from typing import Deque, List, Optional
 
 from fastapi import APIRouter, FastAPI, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from watchdog.event_bus  import EventSeverity, EventType, WatchdogEvent, event_bus
 from watchdog.kernel     import kernel
@@ -228,8 +228,8 @@ async def get_summary() -> dict:
     }
 
 
-@router.get("/metrics", response_class=JSONResponse)
-async def prometheus_metrics() -> JSONResponse:
+@router.get("/metrics", response_class=PlainTextResponse)
+async def prometheus_metrics() -> PlainTextResponse:
     """
     Prometheus-style metrics in text/plain exposition format.
 
@@ -240,7 +240,6 @@ async def prometheus_metrics() -> JSONResponse:
     """
     snap   = kernel.health_snapshot()
     mind   = shared_mind.global_snapshot()
-    heals  = kernel.healing_strategy.snapshot() if hasattr(kernel, "healing_strategy") else {}
 
     lines: list[str] = [
         "# HELP aureon_watchdog_agents_total Total registered watchdog agents",
@@ -288,16 +287,17 @@ async def prometheus_metrics() -> JSONResponse:
         "",
         "# HELP aureon_watchdog_mind_agents_connected Agents connected to SharedMind",
         "# TYPE aureon_watchdog_mind_agents_connected gauge",
-        f'aureon_watchdog_mind_agents_connected {len(mind.get("agents", {}))}',
+        f'aureon_watchdog_mind_agents_connected {mind.get("total_shards", 0)}',
         "",
         "# HELP aureon_watchdog_healing_agents Agents currently in healing state",
         "# TYPE aureon_watchdog_healing_agents gauge",
-        f'aureon_watchdog_healing_agents {sum(1 for v in mind.get("agents", {}).values() if v.get("state") == "healing")}',
+        f'aureon_watchdog_healing_agents {mind.get("state_counts", {}).get("healing", 0)}',
         "",
     ]
 
-    text = "\n".join(lines)
-    return JSONResponse(
+    text = "\n".join(lines) + "\n"
+    # Prometheus needs the raw exposition text, not a JSON-encoded string.
+    return PlainTextResponse(
         content=text,
         media_type="text/plain; version=0.0.4; charset=utf-8",
     )

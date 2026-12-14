@@ -176,6 +176,23 @@ class ArbitrageScanner:
         """True when at least one on-chain venue client is configured."""
         return self._uni is not None or self._sushi is not None
 
+    def gas_price_wei(self) -> Optional[int]:
+        """
+        Current gas price (wei) from the same RPC the quotes come from, or
+        None when no venue client is configured or the call fails.  Callers
+        use it to net gas out of an opportunity — never a guessed value.
+        """
+        client = self._uni if self._uni is not None else self._sushi
+        w3 = getattr(client, "w3", None)
+        if w3 is None:
+            return None
+        try:
+            price = int(w3.eth.gas_price)
+        except Exception as exc:
+            logger.warning("gas price unavailable: %s", exc)
+            return None
+        return price if price > 0 else None
+
     # ── raw venue quotes ──────────────────────────────────────────────────────
 
     def _sell_quote(self, venue: str) -> Optional[int]:

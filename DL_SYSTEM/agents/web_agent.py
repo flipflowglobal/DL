@@ -22,8 +22,12 @@ class WebAgent:
                 "Run: pip install playwright && playwright install chromium"
             )
         self.pw = sync_playwright().start()
-        self.browser = self.pw.chromium.launch(headless=True)
-        self.page = self.browser.new_page()
+        try:
+            self.browser = self.pw.chromium.launch(headless=True)
+            self.page = self.browser.new_page()
+        except BaseException:
+            self.pw.stop()
+            raise
 
     def goto(self, url):
         self.page.goto(url)
