@@ -81,6 +81,25 @@ def resolve_pool_and_asset(chain_id: int, env: dict) -> tuple[str, str]:
     return pool, asset
 
 
+def parse_amount_wei(amount: str, decimals: int = 18) -> int:
+    """
+    Convert a decimal token amount string to base units exactly (no float
+    rounding). Raises ValueError for non-positive, malformed or over-precise
+    amounts.
+    """
+    from decimal import Decimal, InvalidOperation
+    try:
+        value = Decimal(str(amount).strip())
+    except InvalidOperation as exc:
+        raise ValueError(f"invalid amount {amount!r}") from exc
+    if not value.is_finite() or value <= 0:
+        raise ValueError(f"amount must be > 0 (got {amount!r})")
+    scaled = value.scaleb(decimals)
+    if scaled != scaled.to_integral_value():
+        raise ValueError(f"amount {amount!r} has more than {decimals} decimal places")
+    return int(scaled)
+
+
 def _env_bool(name: str, default: str = "true") -> bool:
     return os.getenv(name, default).strip().lower() in ("1", "true", "yes")
 
@@ -122,10 +141,8 @@ def main() -> int:
     require_contract(w3, pool_addr, "Aave Pool")
     require_contract(w3, receiver, "Flash receiver")
 
-    amount_eth = float(os.getenv("FLASH_LOAN_AMOUNT_ETH", "0.01"))
-    if amount_eth <= 0:
-        raise RuntimeError("FLASH_LOAN_AMOUNT_ETH must be > 0")
-    amount_wei = Web3.to_wei(amount_eth, "ether")
+    amount_eth = os.getenv("FLASH_LOAN_AMOUNT_ETH", "0.01").strip()
+    amount_wei = parse_amount_wei(amount_eth)
 
     pool = w3.eth.contract(address=pool_addr, abi=AAVE_POOL_ABI)
     tx = pool.functions.flashLoan(

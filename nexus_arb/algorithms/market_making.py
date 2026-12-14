@@ -7,20 +7,20 @@ Theory (Avellaneda & Stoikov 2008)
 -----------------------------------
 Market maker maintains inventory q, sets bid/ask around reservation price:
 
-  r(s, q, t) = s - q·γ·σ²·(T-t)       (reservation price)
-  δ_bid = r - s_bid  =  1/γ + γ·σ²·(T-t)·q + σ²·(T-t)/2   }
-  δ_ask = s_ask - r  =  1/γ - γ·σ²·(T-t)·q + σ²·(T-t)/2   }  half-spreads
+  r(s, q, t) = s − q·γ·σ²·(T−t)       (reservation price)
+  Optimal total spread:  δ_a + δ_b = γ·σ²·(T−t) + (2/γ)·ln(1 + γ/κ)
+  Quotes are symmetric around r:  bid = r − δ/2,  ask = r + δ/2
+  (the inventory skew lives entirely in r — long inventory lowers both
+  quotes so the ask is more likely to fill).
 
-  Optimal spread:  δ_bid + δ_ask = γ·σ²·(T-t) + (2/γ)·ln(1 + γ/κ)
-    where κ = order arrival rate decay parameter
-
-Inventory risk: penalised by risk-aversion γ.  Higher γ → tighter quotes
-  as MM approaches end of horizon; inventory pushed toward 0.
+  κ = order-arrival intensity decay, λ(δ) = A·e^{−κδ}.
+  σ and T must use the same time unit (e.g. σ per √day with T in days).
 
 Extensions implemented:
-  - Time-varying σ (GARCH-compatible)
-  - Position limits: clamp inventory to [-q_max, q_max]
-  - Asymmetric κ (bid vs ask order arrival rates differ)
+  - Time-varying σ (GARCH-compatible, ``update_vol``)
+  - Position limits: the side that would push |q| beyond q_max is not
+    quoted (``bid_active`` / ``ask_active`` False); recorded fills are
+    never altered.
 """
 from __future__ import annotations
 
@@ -34,6 +34,8 @@ class Quote:
     ask: float
     reservation_price: float
     spread: float
+    bid_active: bool = True     # False ⇒ do not post the bid (inventory at +q_max)
+    ask_active: bool = True     # False ⇒ do not post the ask (inventory at −q_max)
 
     @property
     def mid(self) -> float:
@@ -46,8 +48,8 @@ class AvellanedaStoikov:
 
     Parameters
     ----------
-    gamma       : risk-aversion coefficient (>0; higher = tighter quotes)
-    sigma       : asset price volatility (annualised)
+    gamma       : risk-aversion coefficient (>0; higher = stronger inventory skew)
+    sigma       : price volatility in price units per √(time unit of T)
     kappa       : order-flow arrival rate decay
     T           : trading horizon (default 1.0 = 1 day)
     q_max       : maximum absolute inventory
@@ -63,6 +65,8 @@ class AvellanedaStoikov:
         q_max:     int   = 5,
         tick_size: float = 0.01,
     ) -> None:
+        if gamma <= 0 or kappa <= 0 or T <= 0 or sigma < 0 or q_max <= 0:
+            raise ValueError("gamma, kappa, T, q_max must be > 0 and sigma >= 0")
         self.gamma     = gamma
         self.sigma     = sigma
         self.kappa     = kappa
@@ -95,11 +99,8 @@ class AvellanedaStoikov:
         r = mid_price - q * g * sig**2 * tau
         half_spread = 0.5 * g * sig**2 * tau + (1 / g) * math.log(1 + g / self.kappa)
 
-        # Inventory skew: tighten side we want filled, widen opposite
-        skew = q * g * sig**2 * tau / 2
-
-        bid = r - half_spread - skew
-        ask = r + half_spread + skew
+        bid = r - half_spread
+        ask = r + half_spread
 
         if self.tick_size > 0:
             bid = math.floor(bid / self.tick_size) * self.tick_size
@@ -109,19 +110,26 @@ class AvellanedaStoikov:
             bid=bid, ask=ask,
             reservation_price=r,
             spread=ask - bid,
+            bid_active=q < self.q_max,
+            ask_active=q > -self.q_max,
         )
 
     def on_fill(self, side: str, price: float, qty: float = 1.0) -> None:
         """
         Record a fill.  side='bid' → we bought (inventory +), side='ask' → sold (inventory -).
         """
+        if qty <= 0:
+            raise ValueError("fill qty must be positive")
         if side == "bid":
             self._inventory += qty
             self._pnl -= price * qty
-        else:
+        elif side == "ask":
             self._inventory -= qty
             self._pnl += price * qty
-        self._inventory = max(-self.q_max, min(self.q_max, self._inventory))
+        else:
+            raise ValueError(f"side must be 'bid' or 'ask', got {side!r}")
+        # Fills are recorded exactly as they happened — clamping inventory here
+        # would desynchronise inventory from cash and corrupt mark-to-market.
 
     def mark_to_market(self, mid_price: float) -> float:
         """Realised PnL + unrealised inventory value."""

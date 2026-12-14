@@ -151,6 +151,22 @@ QUOTER_ABI = [
 ]
 
 
+ERC20_BALANCE_ABI = [
+    {
+        "name":            "balanceOf",
+        "type":            "function",
+        "stateMutability": "view",
+        "inputs":  [{"name": "owner", "type": "address"}],
+        "outputs": [{"name": "", "type": "uint256"}],
+    }
+]
+
+
+def is_dry_run_hash(tx_hash: Optional[str]) -> bool:
+    """True for the placeholder hash returned by dry-run swaps (nothing was sent)."""
+    return tx_hash is None or tx_hash == _ZERO_HASH
+
+
 class SwapExecutor:
     """
     Signs and broadcasts Uniswap V3 swaps on Ethereum mainnet.
@@ -201,6 +217,21 @@ class SwapExecutor:
             address=Web3.to_checksum_address(QUOTER_ADDRESS),
             abi=QUOTER_ABI,
         )
+
+    # ── balances (real, on-chain) ─────────────────────────────────────────────
+
+    def get_eth_balance(self) -> float:
+        """Native ETH balance of the wallet, in ether."""
+        wei = self.w3.eth.get_balance(self.wallet.account.address)
+        return float(Decimal(int(wei)) / Decimal(10 ** 18))
+
+    def get_usdc_balance(self) -> float:
+        """USDC balance of the wallet, in whole USDC (6 decimals)."""
+        token = self.w3.eth.contract(
+            address=Web3.to_checksum_address(USDC_ADDRESS), abi=ERC20_BALANCE_ABI,
+        )
+        raw = token.functions.balanceOf(self.wallet.account.address).call()
+        return float(Decimal(int(raw)) / Decimal(10 ** USDC_DECIMALS))
 
     # ── helpers ───────────────────────────────────────────────────────────────
 

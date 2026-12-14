@@ -18,9 +18,9 @@ Solution:
 Usage:
     from engine.price_cache import price_cache
 
-    # In any price-fetching method:
-    def get_price(self) -> float:
-        return price_cache.get(self._fetch_from_api)
+    # In any price-fetching method (None when no real price is available):
+    def get_price(self) -> Optional[float]:
+        return price_cache.get_or_none(self._fetch_from_api)
 
     # Force a fresh fetch:
     price_cache.invalidate()

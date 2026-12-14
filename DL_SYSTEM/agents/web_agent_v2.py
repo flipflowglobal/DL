@@ -36,15 +36,22 @@ class WebAgent:
                 "Note: not supported on Android/Termux."
             )
         self.pw      = sync_playwright().start()
-        self.browser = self.pw.chromium.launch(headless=headless)
-        self.context = self.browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/120 Safari/537.36"
-            ),
-            viewport={"width": 1280, "height": 800},
-        )
-        self.page = self.context.new_page()
+        self.browser = None
+        self.context = None
+        try:
+            self.browser = self.pw.chromium.launch(headless=headless)
+            self.context = self.browser.new_context(
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/120 Safari/537.36"
+                ),
+                viewport={"width": 1280, "height": 800},
+            )
+            self.page = self.context.new_page()
+        except BaseException:
+            # never leak a Playwright driver / browser process on a failed start
+            self.close()
+            raise
 
     # ── Interaction helpers ───────────────────────────────────────────────────
 
@@ -101,10 +108,14 @@ class WebAgent:
             return False
 
     def close(self) -> None:
-        """Close the browser and stop Playwright."""
+        """Close the browser and stop Playwright (each step attempted independently)."""
+        for resource in (self.context, self.browser):
+            if resource is not None:
+                try:
+                    resource.close()
+                except Exception:
+                    pass
         try:
-            self.context.close()
-            self.browser.close()
             self.pw.stop()
         except Exception:
             pass

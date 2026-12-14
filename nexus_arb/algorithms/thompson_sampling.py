@@ -20,9 +20,11 @@ probability of each arm k.  At each round:
   1. Sample θ_k ~ Beta(α_k, β_k) for every arm
   2. Select arm k* = argmax θ_k
   3. Observe reward r ∈ [0, 1]
-  4. Update: if r > threshold → α_{k*} += 1, else β_{k*} += 1
+  4. Update: α_{k*} += r,  β_{k*} += 1 − r
 
-For continuous rewards in (0, 1) we threshold at the running mean.
+For binary rewards this is the exact conjugate update; for continuous
+rewards in [0, 1] it is the fractional (expected Bernoulli) update.
+``reward_threshold`` only controls the ``n_rewarded`` success counter.
 
 Bayesian Regret Bound
 ---------------------
@@ -42,6 +44,7 @@ Formal Specification
 
   Invariants:
     - α_k >= alpha0, β_k >= beta0 for all k (monotone non-decreasing)
+    - α_k + β_k = alpha0 + beta0 + n_selected_k
     - select() is stochastic: same state → different outputs (unless seeded)
 """
 
@@ -50,6 +53,7 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass
+from statistics import NormalDist
 from typing import Dict, List, Optional, Sequence
 
 
@@ -90,8 +94,8 @@ class ThompsonSamplingBandit:
     >>> arm = bandit.select()
     >>> reward = 0.8   # normalized profit
     >>> bandit.update(arm, reward)
-    >>> bandit.expected_rewards()
-    {'uniswap_v3': 0.667, 'sushiswap': 0.5, 'curve': 0.5}
+    >>> bandit.expected_rewards()   # e.g. if "uniswap_v3" was selected:
+    ... # {'uniswap_v3': 0.6429, 'sushiswap': 0.5, 'curve': 0.5}   (α=1.8, β=1.2)
     """
 
     def __init__(
@@ -162,12 +166,17 @@ class ThompsonSamplingBandit:
         stats.n_selected += 1
         stats.total_reward += reward
 
-        # Soft Bernoulli update: success probability = reward
+        # Fractional Beta-Bernoulli update: a reward r ∈ [0, 1] is treated as
+        # r pseudo-successes and (1 − r) pseudo-failures.  This is the exact
+        # conjugate update for binary rewards and the standard extension to
+        # bounded continuous rewards (the posterior mean converges to E[r]).
+        # The old thresholded update discarded the (1 − r) failure mass of
+        # every "success" and the r success mass of every "failure", biasing
+        # the posterior toward 0/1.
+        stats.alpha += reward
+        stats.beta += (1.0 - reward)
         if reward >= self._threshold:
-            stats.alpha += reward               # weighted success
             stats.n_rewarded += 1
-        else:
-            stats.beta += (1.0 - reward)        # weighted failure
 
     def reset(self, arm: Optional[str] = None, alpha0: float = 1.0, beta0: float = 1.0) -> None:
         """
@@ -204,14 +213,20 @@ class ThompsonSamplingBandit:
 
     def confidence_interval(self, arm: str, confidence: float = 0.95) -> tuple:
         """
-        Return approximate (lower, upper) credible interval for arm's reward.
-        Uses Wilson score as a fast analytic approximation.
+        Return an approximate central (lower, upper) credible interval for
+        the arm's success probability: normal approximation to the
+        Beta(α, β) posterior, using the exact posterior variance
+        αβ / ((α+β)²(α+β+1)) and the exact normal quantile for ``confidence``.
         """
+        if not 0.0 < confidence < 1.0:
+            raise ValueError("confidence must be in (0, 1)")
         s = self._stats[arm]
-        n = s.alpha + s.beta
-        p = s.expected_reward
-        z = 1.96 if confidence == 0.95 else 2.576   # 95% or 99%
-        margin = z * math.sqrt(p * (1 - p) / max(n, 1))
+        a, b = s.alpha, s.beta
+        n = a + b
+        p = a / n
+        sd = math.sqrt(a * b / (n * n * (n + 1.0)))
+        z = NormalDist().inv_cdf(0.5 + confidence / 2.0)
+        margin = z * sd
         return (max(0.0, round(p - margin, 4)), min(1.0, round(p + margin, 4)))
 
     # ── internal ──────────────────────────────────────────────────────────────

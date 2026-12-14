@@ -25,6 +25,10 @@ class ShapleyScorer:
 
     def shapley_values(self, value_fn: Callable[[List[int]], float], weights: Optional[np.ndarray] = None) -> np.ndarray:
         n = self._n
+        # The coalition cache is only valid for ONE characteristic function:
+        # reusing it across calls with a different value_fn returned stale
+        # values from the previous game.
+        self._cache.clear()
         phi = np.zeros(n)
         for _ in range(self._T):
             perm = self._rng.permutation(n).tolist()
@@ -47,10 +51,9 @@ class ShapleyScorer:
     def _cached_value(self, value_fn: Callable[[List[int]], float], S: List[int]) -> float:
         key = frozenset(S)
         if key not in self._cache:
-            try:
-                self._cache[key] = float(value_fn(list(key)))
-            except Exception:
-                self._cache[key] = 0.0
+            # Errors propagate: substituting 0.0 would silently corrupt every
+            # marginal contribution involving this coalition.
+            self._cache[key] = float(value_fn(sorted(key)))
         return self._cache[key]
 
     def clear_cache(self) -> None:
@@ -108,6 +111,7 @@ class ShapleyScorer:
         if n > 16:
             logger.warning("exact_shapley called with n=%d > 16; falling back to MC", n)
             return self.shapley_values(value_fn)
+        self._cache.clear()
         phi = np.zeros(n)
         fact = math.factorial
         for i in range(n):

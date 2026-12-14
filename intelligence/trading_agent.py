@@ -518,6 +518,13 @@ class TradingAgent:
         self._price_history.clear()
         self._ppo_buffer   = []
         self._ppo_pending  = None
+        self._ppo_price_scale = None
+        self._adaptive_bandit = None
+        if self.config.strategy in (Strategy.ADAPTIVE, Strategy.MEAN_REVERSION):
+            # Filter state / CMA-ES parameters were fitted on the old price
+            # history; start them fresh with the reset account.
+            self._algorithm = self._build_algorithm()
+            self._mr_window, self._mr_threshold, self._mr_scale = 12, 0.015, 1.0
         self.cycle_count   = 0
         self.trades_made   = 0
         self.total_pnl     = 0.0
@@ -1115,6 +1122,8 @@ class TradingAgent:
             "cycle_count":    self.cycle_count,
             "trades_made":    self.trades_made,
             "total_pnl_usd":  round(self.total_pnl, 2),
+            "errors":         self.errors,
+            "consecutive_errors": self.consecutive_errors,
             "dry_run":        self.config.dry_run,
             "mode":           self.MODE,
             "scan_interval":  self.config.scan_interval,

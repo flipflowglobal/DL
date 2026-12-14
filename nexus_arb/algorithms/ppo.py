@@ -99,6 +99,27 @@ class _MLP:
         h = _relu(self.W1 @ x + self.b1)
         return self.W2 @ h + self.b2
 
+    def forward_batch(self, X: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Batched forward pass.  Returns (outputs (B,out), hidden (B,h), pre-act (B,h))."""
+        pre = X @ self.W1.T + self.b1
+        h = _relu(pre)
+        return h @ self.W2.T + self.b2, h, pre
+
+    def backward_batch(
+        self, X: np.ndarray, h: np.ndarray, pre: np.ndarray, d_out: np.ndarray,
+    ) -> List[np.ndarray]:
+        """
+        Exact gradients of a scalar loss w.r.t. [W1, b1, W2, b2] given
+        d_out = ∂loss/∂outputs (shape (B, out)), by backpropagation.
+        """
+        dW2 = d_out.T @ h
+        db2 = d_out.sum(axis=0)
+        d_h = d_out @ self.W2
+        d_pre = d_h * (pre > 0.0)
+        dW1 = d_pre.T @ X
+        db1 = d_pre.sum(axis=0)
+        return [dW1, db1, dW2, db2]
+
     def params(self) -> List[np.ndarray]:
         return [self.W1, self.b1, self.W2, self.b2]
 
@@ -328,7 +349,7 @@ class TradingPolicy:
             mean_advantage = float(adv_mean),
         )
 
-    # ── numerical gradient step ───────────────────────────────────────────────
+    # ── analytic gradient step ────────────────────────────────────────────────
 
     def _ppo_step(
         self,
@@ -339,92 +360,63 @@ class TradingPolicy:
         returns:  np.ndarray,
     ) -> Tuple[float, float, float]:
         """
-        Estimate PPO clipped policy loss + value loss via numerical gradient
-        and apply a vanilla SGD step.  Pure NumPy — no autograd.
+        One SGD step on the PPO clipped-surrogate actor loss and the MSE
+        critic loss, using exact back-propagated gradients.
+
+        Actor loss  L_π = −mean[ min(r·A, clip(r, 1±ε)·A) + c_H·H(π) ]
+                    r = exp(log π(a|s) − log π_old(a|s))
+          ∂min/∂z  = A·r·(onehot(a) − π)  when r·A ≤ clip(r)·A, else 0
+          ∂H/∂z_k  = −π_k (log π_k + H)
+        Critic loss L_V = c_V · mean[(V(s) − R)²]
 
         Returns
         -------
-        (policy_loss, value_loss, entropy)  — scalar floats for logging.
+        (policy_loss, value_loss, entropy) evaluated *before* the step.
         """
         B = len(states)
-        pl_total = vl_total = ent_total = 0.0
+        X = np.asarray(states, dtype=np.float64)
+        acts = np.asarray(actions, dtype=np.int64)
 
-        # Collect parameter gradients via finite differences (2-point)
-        eps_fd = 1e-5
+        # ── actor ────────────────────────────────────────────────────────────
+        logits, h_a, pre_a = self._actor.forward_batch(X)
+        logits = logits - logits.max(axis=1, keepdims=True)
+        exp_l = np.exp(logits)
+        probs = exp_l / exp_l.sum(axis=1, keepdims=True)
+        log_probs = np.log(np.maximum(probs, 1e-300))
+        lp = log_probs[np.arange(B), acts]
+        ratio = np.exp(np.clip(lp - old_lps, -50.0, 50.0))
+        surr1 = ratio * adv
+        surr2 = np.clip(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * adv
+        surr = np.minimum(surr1, surr2)
+        ent = -(probs * log_probs).sum(axis=1)
+        policy_loss = float(-(surr + self.ent_coef * ent).mean())
 
-        def _actor_loss(param_vec: np.ndarray) -> float:
-            """Clipped surrogate actor loss for one mini-batch."""
-            self._set_actor_params(param_vec)
-            loss = 0.0
-            for i in range(B):
-                logits = self._actor.forward(states[i])
-                probs  = _softmax(logits)
-                lp     = math.log(max(float(probs[actions[i]]), 1e-10))
-                ratio  = math.exp(lp - old_lps[i])
-                cl     = min(ratio * adv[i],
-                             np.clip(ratio, 1 - self.clip_eps, 1 + self.clip_eps) * adv[i])
-                ent    = -float(np.sum(probs * np.log(probs + 1e-8)))
-                loss  += -(cl + self.ent_coef * ent)
-            return loss / B
+        onehot = np.zeros_like(probs)
+        onehot[np.arange(B), acts] = 1.0
+        active = (surr1 <= surr2).astype(np.float64)          # gradient flows through r
+        d_surr = (active * adv * ratio)[:, None] * (onehot - probs)
+        d_ent = -probs * (log_probs + ent[:, None])
+        d_logits = -(d_surr + self.ent_coef * d_ent) / B
+        grads_a = self._actor.backward_batch(X, h_a, pre_a, d_logits)
+        self._apply_sgd(self._actor, grads_a)
 
-        def _critic_loss(param_vec: np.ndarray) -> float:
-            """MSE value loss for one mini-batch."""
-            self._set_critic_params(param_vec)
-            loss = 0.0
-            for i in range(B):
-                v_pred = float(self._critic.forward(states[i])[0])
-                loss  += (v_pred - returns[i]) ** 2
-            return loss / B * self.vf_coef
+        # ── critic ───────────────────────────────────────────────────────────
+        v, h_c, pre_c = self._critic.forward_batch(X)
+        v = v[:, 0]
+        err = v - np.asarray(returns, dtype=np.float64)
+        value_loss = float(self.vf_coef * np.mean(err * err))
+        d_v = (2.0 * self.vf_coef / B) * err[:, None]
+        grads_c = self._critic.backward_batch(X, h_c, pre_c, d_v)
+        self._apply_sgd(self._critic, grads_c)
 
-        # Compute metrics with current params
-        a_params = self._get_actor_params()
-        c_params = self._get_critic_params()
-        pl = _actor_loss(a_params)
-        vl = _critic_loss(c_params)
+        return policy_loss, value_loss, float(ent.mean())
 
-        # Finite-difference gradient for actor
-        grad_a = np.zeros_like(a_params)
-        for k in range(len(a_params)):
-            p_plus  = a_params.copy(); p_plus[k]  += eps_fd
-            p_minus = a_params.copy(); p_minus[k] -= eps_fd
-            grad_a[k] = (_actor_loss(p_plus) - _actor_loss(p_minus)) / (2 * eps_fd)
-        self._set_actor_params(a_params)   # restore
-
-        # Clip gradient
-        norm_a = np.linalg.norm(grad_a)
-        if norm_a > self.max_grad_norm:
-            grad_a = grad_a * self.max_grad_norm / norm_a
-
-        # SGD step for actor
-        self._set_actor_params(a_params - self.lr * grad_a)
-
-        # Finite-difference gradient for critic
-        grad_c = np.zeros_like(c_params)
-        for k in range(len(c_params)):
-            p_plus  = c_params.copy(); p_plus[k]  += eps_fd
-            p_minus = c_params.copy(); p_minus[k] -= eps_fd
-            grad_c[k] = (_critic_loss(p_plus) - _critic_loss(p_minus)) / (2 * eps_fd)
-        self._set_critic_params(c_params)  # restore
-
-        norm_c = np.linalg.norm(grad_c)
-        if norm_c > self.max_grad_norm:
-            grad_c = grad_c * self.max_grad_norm / norm_c
-
-        # SGD step for critic
-        self._set_critic_params(c_params - self.lr * grad_c)
-
-        # Entropy for logging
-        ent_sum = 0.0
-        for i in range(B):
-            logits = self._actor.forward(states[i])
-            probs  = _softmax(logits)
-            ent_sum += -float(np.sum(probs * np.log(probs + 1e-8)))
-
-        pl_total  += pl
-        vl_total  += vl
-        ent_total += ent_sum / B
-
-        return pl_total, vl_total, ent_total
+    def _apply_sgd(self, net: "_MLP", grads: List[np.ndarray]) -> None:
+        """Global-norm gradient clipping followed by a vanilla SGD step (in place)."""
+        norm = math.sqrt(sum(float(np.sum(g * g)) for g in grads))
+        scale = self.max_grad_norm / norm if norm > self.max_grad_norm > 0 else 1.0
+        for p, g in zip(net.params(), grads):
+            p -= self.lr * scale * g
 
     # ── param vector helpers ──────────────────────────────────────────────────
 

@@ -7,7 +7,10 @@ set -euo pipefail
 
 # 1️⃣ Activate virtual environment
 echo "Activating virtual environment..."
-source ~/OnTheDL/venv/bin/activate
+# Activate the project venv if present (path overridable via AUREON_VENV)
+VENV="${AUREON_VENV:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/venv}"
+if [ -f "$VENV/bin/activate" ]; then source "$VENV/bin/activate"; fi
+cd "$(dirname "${BASH_SOURCE[0]}")"
 
 # 2️⃣ Upgrade pip
 echo "Upgrading pip..."
@@ -35,7 +38,7 @@ fi
 
 # 6️⃣ Start server detached (nohup)
 echo "Starting Aureon + OnTheDL server as a daemon..."
-nohup uvicorn main:app --host 0.0.0.0 --port 8010 > $LOGFILE 2>&1 &
+nohup uvicorn main:app --host "${API_HOST:-127.0.0.1}" --port 8010 > $LOGFILE 2>&1 &
 SERVER_PID=$!
 echo "Server started in background with PID: $SERVER_PID"
 

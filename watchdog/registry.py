@@ -28,6 +28,8 @@ _SKIP_DIRS = frozenset({
     ".git", "__pycache__", ".venv", "venv", "env",
     "node_modules", ".mypy_cache", ".pytest_cache",
     "dist", "build", "site-packages", ".opencode",
+    # Agent worktrees are full repository copies — never watch them.
+    ".claude", ".watchdog_backups",
 })
 
 _SKIP_FILES = frozenset({

@@ -64,6 +64,24 @@ class GaussianProcessRegressor:
         self._L: Optional[np.ndarray] = None   # Cholesky of K+σ²I
         self._alpha: Optional[np.ndarray] = None  # (K+σ²I)^{-1} y
 
+    def _as_2d(self, X) -> np.ndarray:
+        """
+        Coerce inputs to shape (n_samples, n_features).  A 1-D array is a
+        batch of scalar inputs (n, 1) — unless the model was fitted on
+        d > 1 features and the array has length d, in which case it is a
+        single d-dimensional point.
+        """
+        X = np.asarray(X, dtype=float)
+        if X.ndim == 0:
+            return X.reshape(1, 1)
+        if X.ndim == 1:
+            if self._X is not None and self._X.shape[1] > 1 and X.shape[0] == self._X.shape[1]:
+                return X.reshape(1, -1)
+            return X.reshape(-1, 1)
+        if X.ndim != 2:
+            raise ValueError(f"X must be 1-D or 2-D, got shape {X.shape}")
+        return X
+
     def _k(self, X1: np.ndarray, X2: np.ndarray) -> np.ndarray:
         """Compute kernel matrix K[i,j] = k(X1[i], X2[j])."""
         X1 = np.atleast_2d(X1)
@@ -81,8 +99,12 @@ class GaussianProcessRegressor:
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> None:
         """Fit GP to training data (X, y). Slides window at max_points."""
-        X = np.atleast_2d(X)
-        y = np.asarray(y, dtype=float)
+        X = self._as_2d(X)
+        y = np.asarray(y, dtype=float).ravel()
+        if len(X) != len(y):
+            raise ValueError(f"X has {len(X)} rows but y has {len(y)} values")
+        if self._X is not None and X.shape[1] != self._X.shape[1]:
+            raise ValueError("feature dimension differs from previously fitted data")
         if self._X is None:
             self._X = X
             self._y = y
@@ -96,20 +118,30 @@ class GaussianProcessRegressor:
 
     def _update_cache(self) -> None:
         K = self._k(self._X, self._X)
-        K += (self.noise_var + 1e-6) * np.eye(len(self._X))
-        try:
-            self._L = np.linalg.cholesky(K)
-            self._alpha = np.linalg.solve(self._L.T, np.linalg.solve(self._L, self._y))
-        except np.linalg.LinAlgError:
+        n = len(self._X)
+        jitter = 1e-6 * max(float(np.mean(np.diag(K))), 1e-12)
+        last_exc: Optional[Exception] = None
+        for _ in range(6):                      # escalate jitter ×10 up to 5 times
+            try:
+                L = np.linalg.cholesky(K + (self.noise_var + jitter) * np.eye(n))
+                break
+            except np.linalg.LinAlgError as exc:
+                last_exc = exc
+                jitter *= 10.0
+        else:
             self._L = None
             self._alpha = None
+            raise np.linalg.LinAlgError(
+                f"GP kernel matrix not positive definite even with jitter: {last_exc}")
+        self._L = L
+        self._alpha = np.linalg.solve(L.T, np.linalg.solve(L, self._y))
 
     def predict(self, X_star: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """
         Returns (mean, std) at X_star.
         If no data, returns prior mean=0, std=√signal_var.
         """
-        X_star = np.atleast_2d(X_star)
+        X_star = self._as_2d(X_star)
         if self._X is None or self._alpha is None:
             n = len(X_star)
             return np.zeros(n), np.full(n, math.sqrt(self.signal_var))
@@ -118,7 +150,10 @@ class GaussianProcessRegressor:
         mu = K_star @ self._alpha
 
         v = np.linalg.solve(self._L, K_star.T)
-        k_ss = np.array([self._k(x[None], x[None])[0, 0] for x in X_star])
+        if self.kernel == Kernel.LINEAR:
+            k_ss = self.signal_var * np.sum(X_star * X_star, axis=1)
+        else:
+            k_ss = np.full(len(X_star), self.signal_var)       # stationary: k(x,x) = σ_f²
         var  = np.maximum(k_ss - np.sum(v**2, axis=0), 0.0)
         return mu, np.sqrt(var)
 
@@ -127,7 +162,7 @@ class GaussianProcessRegressor:
         if self._L is None or self._y is None:
             return -float("inf")
         n = len(self._y)
-        sign, log_det = np.linalg.slogdet(self._L @ self._L.T)
+        log_det = 2.0 * float(np.sum(np.log(np.diag(self._L))))
         return float(
             -0.5 * self._y @ self._alpha
             - 0.5 * log_det

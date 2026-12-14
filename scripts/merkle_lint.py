@@ -11,15 +11,20 @@ SHA-256 digest of the corresponding file's contents.
 Output (JSON to stdout):
     {
         "leaves": [
-            {"file": "solhint.out",  "hash": "abcd..."},
+            {"file": "solhint.out",  "hash": "abcd...", "bytes": 123},
             ...
         ],
-        "root": "ef01..."
+        "root": "ef01...",
+        "clean": false
     }
 
 Convention:
-    An all-zero root (000...000) means every input file was empty or missing,
-    which signals a *clean* lint run (no findings).
+    An all-zero root (000...000) and "clean": true mean every input file
+    exists and is empty (no findings). A MISSING input is an error (exit 2),
+    not a clean result: a linter that crashed or never ran must not be
+    reported as clean. Pass --allow-missing to treat missing files as
+    empty (they are still listed with "missing": true).
+    Exit codes: 0 = clean, 1 = findings present, 2 = missing input(s).
 """
 
 from __future__ import annotations
@@ -29,7 +34,7 @@ import hashlib
 import json
 import os
 import sys
-from typing import List
+from typing import List, Optional
 
 
 def _sha256(data: bytes) -> str:
@@ -53,30 +58,48 @@ def _merkle_root(hashes: List[str]) -> str:
     return layer[0]
 
 
-def main() -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Merkle-root aggregator for lint outputs")
     parser.add_argument(
         "--inputs", nargs="+", required=True,
         help="Lint/audit output files to aggregate",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--allow-missing", action="store_true",
+        help="Treat missing input files as empty instead of failing",
+    )
+    args = parser.parse_args(argv)
 
+    result = aggregate(args.inputs, allow_missing=args.allow_missing)
+    print(json.dumps(result, indent=2))
+    if result["missing"] and not args.allow_missing:
+        print(f"ERROR: missing lint output(s): {', '.join(result['missing'])}", file=sys.stderr)
+        return 2
+    return 0 if result["clean"] else 1
+
+
+def aggregate(paths: List[str], allow_missing: bool = False) -> dict:
+    """Hash each input file and build the Merkle root (see module docstring)."""
     leaves = []
-    for path in args.inputs:
+    missing: List[str] = []
+    total_bytes = 0
+    for path in paths:
         if os.path.isfile(path):
             with open(path, "rb") as fh:
                 data = fh.read()
+            leaf = {"file": path, "hash": _sha256(data), "bytes": len(data)}
         else:
-            data = b""  # missing file ⇒ empty ⇒ clean
-        h = _sha256(data)
-        leaves.append({"file": path, "hash": h})
+            data = b""
+            missing.append(path)
+            leaf = {"file": path, "hash": _sha256(data), "bytes": 0, "missing": True}
+        total_bytes += len(data)
+        leaves.append(leaf)
 
-    leaf_hashes = [leaf["hash"] for leaf in leaves]
-    root = _merkle_root(leaf_hashes)
-
-    result = {"leaves": leaves, "root": root}
-    print(json.dumps(result, indent=2))
-    return 0
+    clean = total_bytes == 0
+    root = "0" * 64 if clean else _merkle_root([leaf["hash"] for leaf in leaves])
+    return {"leaves": leaves, "root": root,
+            "clean": clean and (allow_missing or not missing),
+            "missing": missing}
 
 
 if __name__ == "__main__":

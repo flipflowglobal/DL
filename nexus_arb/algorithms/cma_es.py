@@ -150,7 +150,7 @@ class CMAES:
         C  = np.eye(self.n)          # covariance matrix
         D  = np.ones(self.n)         # eigenvalues
         B  = np.eye(self.n)          # eigenvectors (columns)
-        eigen_eval = 0               # last generation that updated B, D
+        eigen_eval = 0               # n_evals at the last B, D update
 
         history: List[float] = []
         n_evals  = 0
@@ -160,12 +160,15 @@ class CMAES:
 
         for gen in range(1, n_generations + 1):
             # ── Sample λ offspring ───────────────────────────────────────────
-            if gen - eigen_eval > self._lam / (self._c1 + self._cmu) / self.n / 10:
+            # Lazy eigendecomposition (Hansen): refresh B, D whenever more
+            # than λ/(c1+cμ)/n/10 *evaluations* have passed — always on the
+            # first generation so sampling never uses a stale identity basis.
+            if gen == 1 or n_evals - eigen_eval > self._lam / (self._c1 + self._cmu) / self.n / 10:
                 # Update B, D from C
                 C = np.triu(C) + np.triu(C, 1).T   # enforce symmetry
                 D2, B = np.linalg.eigh(C)
                 D = np.sqrt(np.maximum(D2, 1e-20))
-                eigen_eval = gen
+                eigen_eval = n_evals
 
             # z ~ N(0, I), y = B · diag(D) · z, x = m + σ · y
             Z = self.rng.standard_normal((self._lam, self.n))

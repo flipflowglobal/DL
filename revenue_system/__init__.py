@@ -14,6 +14,7 @@ revenue_reconciliation : reconcile() — on-chain vs DB balance verification
 
 from .revenue_recording import (
     record_flash_arbitrage,
+    update_trade_status,
     record_withdrawal,
     record_chain_health,
     record_rpc_diagnostic,
@@ -26,6 +27,7 @@ from .revenue_reconciliation import reconcile
 
 __all__ = [
     "record_flash_arbitrage",
+    "update_trade_status",
     "record_withdrawal",
     "record_chain_health",
     "record_rpc_diagnostic",

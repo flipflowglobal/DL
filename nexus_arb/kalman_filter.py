@@ -1,15 +1,37 @@
 # Copyright (c) 2026 Darcel King. All rights reserved.
 # SPDX-License-Identifier: LicenseRef-Proprietary
 """
-nexus_arb/kalman_filter.py — IMM filter with 3 Square-Root UKFs.
+nexus_arb/kalman_filter.py — Interacting Multiple Model (IMM) filter with
+three Unscented Kalman Filters.
 
 Backward-compat class name: KalmanFilter.
 
-State: x = [price, velocity]  n=2
-Markov: pi = [[0.90,0.08,0.02],[0.05,0.93,0.02],[0.10,0.10,0.80]]
-Mode 0 Trending:  x' = [p+v*dt, v*0.99]
-Mode 1 Mean-rev:  x' = [p+theta*(0-p)*dt, 0]  theta=0.30
-Mode 2 Jump-diff: x' = [p+J, 0]  J~N(0,0.05)
+State  x = [price, velocity]   (velocity in price units per observation)
+Obs    z = price                (H = [1, 0])
+
+Mode Markov matrix (row i → column j = P(mode_{t+1}=j | mode_t=i)):
+    pi = [[0.90,0.08,0.02],[0.05,0.93,0.02],[0.10,0.10,0.80]]
+
+Modes (dt = 1 observation):
+  0 Trending        x' = [p + v·dt, 0.99·v]          small process noise
+  1 Mean-reverting  x' = [p + θ(m − p)·dt, 0]        θ = 0.30, m = slow EWMA
+                                                    of the observed prices
+  2 Jump-diffusion  x' = [p, 0]                      large process noise
+                                                    (jump σ_J = 2 % of price)
+
+The jump is modelled as inflated process noise, not by drawing random
+numbers inside the transition function (which would make the sigma-point
+propagation stochastic and the filter non-deterministic).  All process and
+measurement noise is expressed *relative to the price level* so the filter
+behaves identically for a $1 token and a $60 000 token.  The measurement
+noise R is adapted online by covariance matching on the fused innovation.
+
+Cycle (Blom & Bar-Shalom IMM):
+  1. mixing probabilities μ_{i|j} = π_ij μ_i / c̄_j,  c̄_j = Σ_i π_ij μ_i
+  2. mixed initial conditions per mode
+  3. UKF predict + update per mode, Gaussian likelihood Λ_j = N(ν_j; 0, S_j)
+  4. μ_j ∝ Λ_j c̄_j
+  5. moment-matched fused estimate
 """
 from __future__ import annotations
 
@@ -17,7 +39,7 @@ import logging
 import math
 import time
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import numpy as np
 
@@ -40,7 +62,7 @@ class IMMState:
 
 
 class KalmanFilter:
-    """IMM filter with 3 SR-UKFs. Drop-in replacement for old KalmanFilter."""
+    """IMM filter with 3 UKFs. Drop-in replacement for the old KalmanFilter."""
 
     _PI = np.array([
         [0.90, 0.08, 0.02],
@@ -48,95 +70,113 @@ class KalmanFilter:
         [0.10, 0.10, 0.80],
     ], dtype=float)
 
+    # Per-step process-noise standard deviations, as fractions of the price
+    # level: (price σ, velocity σ) for each mode.
+    _Q_REL = (
+        (2e-4, 1e-4),     # trending
+        (5e-4, 1e-6),     # mean-reverting
+        (2e-2, 1e-6),     # jump (σ_J = 2 %)
+    )
+    _THETA = 0.30         # mean-reversion speed per observation
+    _ANCHOR_ALPHA = 0.02  # EWMA weight of the mean-reversion anchor
+    _R_ALPHA = 0.05       # covariance-matching adaptation rate for R
+    _R_REL_INIT = 1e-4    # initial measurement σ = 1 bp of price
+    _R_REL_FLOOR = 1e-6   # R never below (0.01 bp · price)²
+
     def __init__(self, event_bus=None) -> None:
         self._bus = event_bus
         self.n = 2
         self._n_modes = 3
-        alpha, beta, kappa = 1e-3, 2.0, 0.0
+        # Unscented transform with α=1, β=2, κ=3−n: all weights positive
+        # and well conditioned (the α=1e-3 choice gives W0 ≈ −10⁶ which
+        # cancels catastrophically at realistic price magnitudes).
+        alpha, beta, kappa = 1.0, 2.0, 3.0 - self.n
         lam = alpha ** 2 * (self.n + kappa) - self.n
         self._lam = lam
         n_sig = 2 * self.n + 1
         self._Wm = np.full(n_sig, 1.0 / (2.0 * (self.n + lam)))
-        self._Wc = np.full(n_sig, 1.0 / (2.0 * (self.n + lam)))
+        self._Wc = self._Wm.copy()
         self._Wm[0] = lam / (self.n + lam)
         self._Wc[0] = lam / (self.n + lam) + (1.0 - alpha ** 2 + beta)
+        self._reset_state()
+
+    # ── state management ─────────────────────────────────────────────────────
+
+    def _reset_state(self) -> None:
         self._mu = np.array([1.0 / 3.0] * 3)
-        self._x = [np.zeros(self.n) for _ in range(self._n_modes)]
-        self._S = [np.eye(self.n) * 0.1 for _ in range(self._n_modes)]
-        self._R = np.array([[0.001]])
+        self._x: List[np.ndarray] = [np.zeros(self.n) for _ in range(self._n_modes)]
+        self._P: List[np.ndarray] = [np.eye(self.n) for _ in range(self._n_modes)]
+        self._R = 0.0
+        self._anchor = 0.0
         self._initialized = False
         self._last_state: Optional[IMMState] = None
         self._prev_regime: Optional[str] = None
 
+    def _initialize(self, z: float) -> None:
+        r0 = (self._R_REL_INIT * z) ** 2
+        for j in range(self._n_modes):
+            self._x[j] = np.array([z, 0.0])
+            self._P[j] = np.diag([r0, (self._R_REL_INIT * z) ** 2])
+        self._R = r0
+        self._anchor = z
+        self._initialized = True
+
+    # ── model ────────────────────────────────────────────────────────────────
+
     def _f(self, x: np.ndarray, mode: int, dt: float = 1.0) -> np.ndarray:
         p, v = float(x[0]), float(x[1])
         if mode == 0:
-            return np.array([p + v * dt, v * 0.99])
+            return np.array([p + v * dt, 0.99 * v])
         if mode == 1:
-            return np.array([p + 0.30 * (0.0 - p) * dt, 0.0])
-        J = float(np.random.normal(0.0, 0.05))
-        return np.array([p + J, 0.0])
+            return np.array([p + self._THETA * (self._anchor - p) * dt, 0.0])
+        return np.array([p, 0.0])
 
-    def _sigma_pts(self, x: np.ndarray, S: np.ndarray) -> np.ndarray:
+    def _Q(self, mode: int, level: float) -> np.ndarray:
+        qp, qv = self._Q_REL[mode]
+        return np.diag([(qp * level) ** 2, (qv * level) ** 2])
+
+    def _sigma_pts(self, x: np.ndarray, P: np.ndarray) -> np.ndarray:
         n = self.n
-        factor = math.sqrt(n + self._lam)
-        pts = np.zeros((2 * n + 1, n))
+        A = (n + self._lam) * (0.5 * (P + P.T))
+        try:
+            L = np.linalg.cholesky(A)
+        except np.linalg.LinAlgError:
+            w, V = np.linalg.eigh(A)
+            L = V @ np.diag(np.sqrt(np.maximum(w, 0.0)))
+        pts = np.empty((2 * n + 1, n))
         pts[0] = x
         for i in range(n):
-            c = S[:, i] if S.shape[1] > i else np.zeros(n)
-            pts[i + 1] = x + factor * c
-            pts[n + i + 1] = x - factor * c
+            pts[i + 1] = x + L[:, i]
+            pts[n + i + 1] = x - L[:, i]
         return pts
 
-    def _cholupdate(self, S: np.ndarray, v: np.ndarray, sign: float) -> np.ndarray:
-        try:
-            P = S @ S.T + sign * np.outer(v, v)
-            P = 0.5 * (P + P.T) + 1e-8 * np.eye(P.shape[0])
-            return np.linalg.cholesky(P)
-        except np.linalg.LinAlgError:
-            try:
-                P = S @ S.T + 1e-6 * np.eye(self.n)
-                return np.linalg.cholesky(P)
-            except np.linalg.LinAlgError:
-                return np.eye(self.n) * 0.1
+    def _ukf_step(self, x: np.ndarray, P: np.ndarray, z: float,
+                  mode: int) -> Tuple[np.ndarray, np.ndarray, float, float, float]:
+        """One UKF predict/update.  Returns (x⁺, P⁺, likelihood, ν, S)."""
+        level = max(abs(float(x[0])), 1e-12)
+        sig = self._sigma_pts(x, P)
+        sp = np.array([self._f(s, mode) for s in sig])
+        x_p = self._Wm @ sp
+        dev = sp - x_p
+        P_p = (dev.T * self._Wc) @ dev + self._Q(mode, level)
+        z_s = sp[:, 0]
+        z_p = float(self._Wm @ z_s)
+        dz = z_s - z_p
+        S = float(self._Wc @ (dz * dz)) + self._R
+        S = max(S, 1e-300)
+        Pxz = (dev.T * self._Wc) @ dz
+        K = Pxz / S
+        nu = z - z_p
+        x_n = x_p + K * nu
+        P_n = P_p - np.outer(K, K) * S
+        P_n = 0.5 * (P_n + P_n.T)
+        # keep P positive semi-definite in the face of round-off
+        w, V = np.linalg.eigh(P_n)
+        P_n = (V * np.maximum(w, 1e-30 * level * level)) @ V.T
+        log_lik = -0.5 * (nu * nu / S + math.log(2.0 * math.pi * S))
+        return x_n, P_n, log_lik, nu, S
 
-    def _ukf_step(self, x: np.ndarray, S: np.ndarray, z: float, mode: int) -> tuple:
-        try:
-            Q_d = [0.01, 0.001] if mode == 0 else [0.05, 0.0001] if mode == 1 else [0.1, 0.0]
-            sqrtQ = np.diag([math.sqrt(q) for q in Q_d])
-            sigma = self._sigma_pts(x, S)
-            sp = np.array([self._f(s, mode) for s in sigma])
-            x_p = sp.T @ self._Wm
-            dev = sp[1:] - x_p
-            wc1 = np.sqrt(np.abs(self._Wc[1:]))
-            A = np.vstack([dev * wc1[:, None], sqrtQ.T])
-            try:
-                _, R_qr = np.linalg.qr(A)
-                S_p = R_qr[:self.n, :self.n].T
-                S_p = S_p * np.where(np.diag(S_p) >= 0, 1.0, -1.0)[:, None]
-            except np.linalg.LinAlgError:
-                S_p = np.eye(self.n) * 0.1
-            S_p = self._cholupdate(S_p, sp[0] - x_p, math.copysign(1.0, self._Wc[0]))
-            z_s = sp[:, 0]
-            z_p = float(self._Wm @ z_s)
-            nu = z - z_p
-            alpha_R = 0.05
-            self._R = (1.0 - alpha_R) * self._R + alpha_R * np.array([[nu ** 2]])
-            R_sc = float(self._R[0, 0])
-            sqrtR = math.sqrt(max(R_sc, 1e-9))
-            S_yy = math.sqrt(sum(self._Wc[i] * (z_s[i] - z_p) ** 2 for i in range(len(z_s))) + R_sc)
-            S_yy = max(S_yy, sqrtR)
-            Pxz = sum(self._Wc[i] * (sp[i] - x_p) * (z_s[i] - z_p) for i in range(len(sp)))
-            K = Pxz / max(S_yy ** 2, 1e-12)
-            x_n = x_p + K * nu
-            S_n = self._cholupdate(S_p, K * S_yy, -1.0)
-            var = max(S_yy ** 2, 1e-12)
-            lik = math.exp(-0.5 * nu ** 2 / var) / (math.sqrt(2 * math.pi * var))
-            if not np.all(np.isfinite(x_n)):
-                return x, S, 1e-300
-            return x_n, S_n, max(lik, 1e-300)
-        except Exception:
-            return x, S, 1e-300
+    # ── public API ───────────────────────────────────────────────────────────
 
     async def update(self, z: float) -> IMMState:
         async def _emit(name: str, data: dict) -> None:
@@ -151,64 +191,72 @@ class KalmanFilter:
             await _emit("filter_anomaly", {"field": "observation", "value": z})
             if self._last_state is not None:
                 return self._last_state
-            z = 1.0
+            # Never fabricate a starting price.
+            raise ValueError(f"KalmanFilter.update: invalid first price observation {z!r}")
 
         if not self._initialized:
-            for j in range(self._n_modes):
-                self._x[j] = np.array([z, 0.0])
-                self._S[j] = np.eye(self.n) * 0.1
-            self._initialized = True
+            self._initialize(z)
 
-        c_bar = self._PI.T @ self._mu
-        c_bar = np.clip(c_bar, 1e-10, None)
-        mu_ij = (self._PI.T * self._mu[None, :]) / c_bar[:, None]
-        x_mix = [sum(float(mu_ij[j, i]) * self._x[i] for i in range(self._n_modes)) for j in range(self._n_modes)]
-        S_mix = []
-        for j in range(self._n_modes):
-            P = np.zeros((self.n, self.n))
-            for i in range(self._n_modes):
-                diff = self._x[i] - x_mix[j]
-                P += float(mu_ij[j, i]) * (self._S[i] @ self._S[i].T + np.outer(diff, diff))
-            P = 0.5 * (P + P.T) + 1e-8 * np.eye(self.n)
-            try:
-                S_mix.append(np.linalg.cholesky(P))
-            except np.linalg.LinAlgError:
-                S_mix.append(np.eye(self.n) * 0.1)
+        m = self._n_modes
+        # 1. mixing
+        c_bar = self._PI.T @ self._mu                      # c̄_j
+        c_bar = np.maximum(c_bar, 1e-300)
+        mu_ij = (self._PI * self._mu[:, None]) / c_bar[None, :]   # [i, j] = μ_{i|j}
+        x_mix, P_mix = [], []
+        for j in range(m):
+            xj = sum(mu_ij[i, j] * self._x[i] for i in range(m))
+            Pj = np.zeros((self.n, self.n))
+            for i in range(m):
+                d = self._x[i] - xj
+                Pj += mu_ij[i, j] * (self._P[i] + np.outer(d, d))
+            x_mix.append(xj)
+            P_mix.append(Pj)
 
-        lhoods = np.zeros(self._n_modes)
-        x_new = [None] * self._n_modes
-        S_new = [None] * self._n_modes
-        for j in range(self._n_modes):
-            xj, Sj, lh = self._ukf_step(np.asarray(x_mix[j]), S_mix[j], z, j)
-            x_new[j], S_new[j], lhoods[j] = xj, Sj, lh
+        # 2. mode-matched filtering
+        log_l = np.empty(m)
+        nus = np.empty(m)
+        Ss = np.empty(m)
+        new_x, new_P = [], []
+        for j in range(m):
+            xj, Pj, ll, nu, S = self._ukf_step(x_mix[j], P_mix[j], z, j)
+            new_x.append(xj)
+            new_P.append(Pj)
+            log_l[j], nus[j], Ss[j] = ll, nu, S
 
-        unnorm = lhoods * c_bar
-        total = float(unnorm.sum())
-        mu_new = unnorm / total if total > 1e-300 else self._mu.copy()
-        mu_new = np.clip(mu_new, 1e-4, 1.0)
+        # 3. mode probabilities (log-sum-exp for numerical safety)
+        log_post = log_l + np.log(c_bar)
+        log_post -= log_post.max()
+        mu_new = np.exp(log_post)
         mu_new /= mu_new.sum()
-        self._mu = mu_new
-        for j in range(self._n_modes):
-            self._x[j] = x_new[j]
-            self._S[j] = S_new[j]
+        mu_new = np.clip(mu_new, 1e-6, 1.0)
+        mu_new /= mu_new.sum()
 
-        x_fus = np.zeros(self.n)
-        for j in range(self._n_modes):
-            x_fus += float(self._mu[j]) * self._x[j]
+        # 4. fused prior innovation (before overwriting) for R adaptation
+        nu_f = float(c_bar @ nus / c_bar.sum())
+        hph_f = float(c_bar @ (Ss - self._R) / c_bar.sum())
+
+        self._mu = mu_new
+        self._x = new_x
+        self._P = new_P
+
+        x_fus = sum(self._mu[j] * self._x[j] for j in range(m))
         P_fus = np.zeros((self.n, self.n))
-        for j in range(self._n_modes):
-            diff = self._x[j] - x_fus
-            P_fus += float(self._mu[j]) * (self._S[j] @ self._S[j].T + np.outer(diff, diff))
+        for j in range(m):
+            d = self._x[j] - x_fus
+            P_fus += self._mu[j] * (self._P[j] + np.outer(d, d))
+
+        # 5. covariance-matching R update and anchor update
+        r_floor = (self._R_REL_FLOOR * z) ** 2
+        r_obs = max(nu_f * nu_f - hph_f, r_floor)
+        self._R = (1.0 - self._R_ALPHA) * self._R + self._R_ALPHA * r_obs
+        self._anchor = (1.0 - self._ANCHOR_ALPHA) * self._anchor + self._ANCHOR_ALPHA * z
 
         dom_idx = int(np.argmax(self._mu))
         dom_regime = _REGIME_NAMES[dom_idx]
         price_var = float(max(P_fus[0, 0], 0.0))
         innovation = z - float(x_fus[0])
-        healthy = np.all(np.isfinite(x_fus)) and price_var < 1e6
-
-        if not healthy:
-            await _emit("imm_divergence", {"reason": "NaN/Inf in fused estimate"})
-            self.reset()
+        healthy = bool(np.all(np.isfinite(x_fus)) and math.isfinite(price_var)
+                       and price_var < (0.5 * z) ** 2)
 
         state = IMMState(
             price_est=float(x_fus[0]),
@@ -220,6 +268,14 @@ class KalmanFilter:
             innovation=float(innovation),
             filter_healthy=healthy,
         )
+        if not healthy:
+            await _emit("imm_divergence", {"reason": "non-finite or exploding fused estimate"})
+            self.reset()
+            # fall back to the observation itself — a real price, not a guess
+            state.price_est = z
+            state.velocity_est = 0.0
+            return state
+
         await _emit("imm_update", {"price_est": state.price_est, "regime": dom_regime})
         if self._prev_regime and self._prev_regime != dom_regime:
             await _emit("regime_change", {"from": self._prev_regime, "to": dom_regime})
@@ -228,20 +284,16 @@ class KalmanFilter:
         return state
 
     @property
-    def price_estimate(self) -> float:
-        return self._last_state.price_est if self._last_state else 0.0
+    def price_estimate(self) -> Optional[float]:
+        """Latest fused price estimate, or None before the first observation."""
+        return self._last_state.price_est if self._last_state else None
 
-    def predict(self, steps: int = 1) -> float:
+    def predict(self, steps: int = 1) -> Optional[float]:
+        """Linear extrapolation of the fused estimate; None before any data."""
         if self._last_state is None:
-            return 0.0
+            return None
         return self._last_state.price_est + self._last_state.velocity_est * steps
 
     def reset(self) -> None:
-        self._mu = np.array([1.0 / 3.0] * 3)
-        self._x = [np.zeros(self.n) for _ in range(self._n_modes)]
-        self._S = [np.eye(self.n) * 0.1 for _ in range(self._n_modes)]
-        self._R = np.array([[0.001]])
-        self._initialized = False
-        self._last_state = None
-        self._prev_regime = None
+        self._reset_state()
         logger.info("KalmanFilter (IMM) reset")

@@ -141,12 +141,16 @@ def clmm_swap_out(state: PoolState, token_in: str, amount_in: float) -> Optional
     L = float(state.liquidity)
     sp = state.sqrt_price_x96 / Q96
     dx = amount_in * (1.0 - state.fee / FEE_DENOM)
+    # Algebraically equivalent, cancellation-free forms of the equations in
+    # the module docstring (L·(√P − √P') loses all precision in float64 when
+    # the trade is tiny relative to L):
+    #   token0 in:  Δy = L·Δx·P / (L + Δx·√P)
+    #   token1 in:  Δx = Δy / (√P·√P'),  √P' = √P + Δy/L
     if token_in == state.token0:
-        sp_new = L * sp / (L + dx * sp)
-        out = L * (sp - sp_new)
+        out = L * dx * sp * sp / (L + dx * sp)
     else:
         sp_new = sp + dx / L
-        out = L * (1.0 / sp - 1.0 / sp_new)
+        out = dx / (sp * sp_new)
     if not math.isfinite(out) or out <= 0:
         return None
     return out
@@ -211,6 +215,14 @@ class BellmanFordScanner:
         self._w3 = w3
         self._bus = event_bus
         self._cfg = {**self._DEFAULT_CONFIG, **(config or {})}
+        # Token registry / decimals: Arbitrum One by default; other chains
+        # pass their own verified registry via config["TOKENS"] and
+        # config["TOKEN_DECIMALS"] (every token needs its decimals).
+        self._tokens: Dict[str, str] = dict(self._cfg.get("TOKENS") or TOKENS)
+        self._decimals: Dict[str, int] = dict(self._cfg.get("TOKEN_DECIMALS") or TOKEN_DECIMALS)
+        missing = [t for t in self._tokens if t not in self._decimals]
+        if missing:
+            raise ValueError(f"BellmanFordScanner: decimals missing for {missing}")
         self._cache = EdgeCache()
         self._pool_addr_cache: Dict[tuple, Optional[str]] = {}
         self._cycle_count = 0
@@ -220,7 +232,7 @@ class BellmanFordScanner:
     # ── on-chain reads ────────────────────────────────────────────────────────
 
     def _read_pool_sync(self, sym_a: str, sym_b: str, fee: int) -> Optional[PoolState]:
-        addr_a, addr_b = TOKENS.get(sym_a), TOKENS.get(sym_b)
+        addr_a, addr_b = self._tokens.get(sym_a), self._tokens.get(sym_b)
         if not addr_a or not addr_b:
             return None
         w3 = self._w3
@@ -264,8 +276,42 @@ class BellmanFordScanner:
             self._cache.set(cache_key, state)
         return state
 
+    def build_graph_sync(self) -> Graph:
+        """Blocking variant of ``_build_graph`` (sequential RPC reads, same cache)."""
+        syms = list(self._tokens.keys())
+        graph: Graph = {}
+        if self._w3 is None:
+            return graph
+        for i, sym_a in enumerate(syms):
+            for sym_b in syms[i + 1:]:
+                for fee in FEE_TIERS:
+                    key = (sym_a, sym_b, fee)
+                    state = self._cache.get(key)
+                    if state is None:
+                        try:
+                            state = self._read_pool_sync(sym_a, sym_b, fee)
+                        except Exception as exc:
+                            logger.debug("build_graph_sync(%s,%s,%d): %s", sym_a, sym_b, fee, exc)
+                            state = None
+                        if state is not None:
+                            self._cache.set(key, state)
+                    if state is not None:
+                        self._add_pool_edges(graph, sym_a, sym_b, state)
+        return graph
+
+    @staticmethod
+    def _add_pool_edges(graph: Graph, sym_a: str, sym_b: str, state: PoolState) -> None:
+        for t_in, t_out in ((sym_a, sym_b), (sym_b, sym_a)):
+            rate = marginal_rate(state, t_in)
+            if rate is None or rate <= 0 or not math.isfinite(rate):
+                continue
+            existing = graph.setdefault(t_in, {}).get(t_out)
+            # keep the pool tier offering the best fee-inclusive rate
+            if existing is None or rate > existing[0]:
+                graph[t_in][t_out] = (rate, state.fee, state.liquidity, state)
+
     async def _build_graph(self) -> Graph:
-        syms = list(TOKENS.keys())
+        syms = list(self._tokens.keys())
         tasks, pairs = [], []
         for i, sym_a in enumerate(syms):
             for sym_b in syms[i + 1:]:
@@ -279,14 +325,7 @@ class BellmanFordScanner:
         for (sym_a, sym_b), state in zip(pairs, results):
             if isinstance(state, BaseException) or state is None:
                 continue
-            for t_in, t_out in ((sym_a, sym_b), (sym_b, sym_a)):
-                rate = marginal_rate(state, t_in)
-                if rate is None or rate <= 0 or not math.isfinite(rate):
-                    continue
-                existing = graph.setdefault(t_in, {}).get(t_out)
-                # keep the pool tier offering the best fee-inclusive rate
-                if existing is None or rate > existing[0]:
-                    graph[t_in][t_out] = (rate, state.fee, state.liquidity, state)
+            self._add_pool_edges(graph, sym_a, sym_b, state)
         return graph
 
     # ── cycle detection ───────────────────────────────────────────────────────
@@ -297,9 +336,11 @@ class BellmanFordScanner:
 
     def spfa_detect_cycles(self, graph: Graph, source: str = "WETH") -> List[Tuple[List[str], float]]:
         """
-        SPFA with a virtual super-source (all distances start at 0).  Every
-        time a vertex has been relaxed ≥ n times a negative cycle exists; the
-        cycle is traced through the predecessor graph.  Returns closed cycles
+        SPFA with a virtual super-source (all distances start at 0).  The
+        number of real edges on each vertex's current shortest path is
+        tracked; once it reaches n (> n-1 edges is impossible for a simple
+        path) a negative cycle exists and is traced through the predecessor
+        graph.  Returns closed cycles
         in trading direction, each with its total weight Σ w (< 0).
         """
         nodes = sorted(set(graph.keys()) | {v for nb in graph.values() for v in nb})
@@ -324,7 +365,7 @@ class BellmanFordScanner:
                 if ndst < dist[v_i] - 1e-12:
                     dist[v_i] = ndst
                     prev[v_i] = u_i
-                    count[v_i] += 1
+                    count[v_i] = count[u_i] + 1      # edges on current path
                     if count[v_i] >= n:
                         if not poisoned[v_i]:
                             poisoned[v_i] = True
@@ -435,7 +476,7 @@ class BellmanFordScanner:
         state: PoolState = edge[3]
         p = (state.sqrt_price_x96 / Q96) ** 2
         raw = p if token == state.token0 else 1.0 / p       # raw usd units per raw token unit
-        return raw * 10 ** (TOKEN_DECIMALS[token] - TOKEN_DECIMALS[usd])
+        return raw * 10 ** (self._decimals[token] - self._decimals[usd])
 
     def _gas_price_wei(self) -> Optional[int]:
         try:
@@ -541,7 +582,7 @@ class BellmanFordScanner:
         for path, _fees, log_sum in self._dfs_enumerate(graph, source, self._cfg["MAX_HOPS"]):
             candidates.setdefault(tuple(path), (path, log_sum))
 
-        dec = TOKEN_DECIMALS[source]
+        dec = self._decimals[source]
         loan_raw = int(self._cfg["REF_LOAN_ETH"] * 10 ** dec)
         premium_raw = loan_raw * AAVE_FEE_BPS // 10_000
         min_prof = self._cfg["MIN_NET_PROFIT_USD"]
@@ -570,14 +611,14 @@ class BellmanFordScanner:
             profits = self._sim_profits(rates, loan_usd, cost_usd, self._cfg["MC_SAMPLES"], self._cfg["SLIPPAGE_BPS"])
             results.append(ArbRoute(
                 path=path,
-                addresses=[TOKENS[s] for s in path],
+                addresses=[self._tokens[s] for s in path],
                 fees=self._path_fees(path, graph),
                 log_weight_sum=log_sum,
                 gross_profit_pct=(outs[-1] / loan_raw - 1.0) * 100.0,
                 net_profit_usd=net_usd,
                 mc_viable_prob=mc_p,
                 kelly_fraction=self.kelly_position_size(mc_p, profits),
-                flash_asset=TOKENS[source],
+                flash_asset=self._tokens[source],
                 flash_amount_wei=loan_raw,
                 net_profit_wei=int(net_raw),
             ))

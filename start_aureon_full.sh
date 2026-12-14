@@ -42,7 +42,7 @@ pkill -f python
 
 # 7️⃣ Start Aureon server in background
 echo "[INFO] Starting Aureon server..."
-nohup uvicorn main:app --host 0.0.0.0 --port 8010 > "$SERVER_LOG" 2>&1 &
+nohup uvicorn main:app --host "${API_HOST:-127.0.0.1}" --port 8010 > "$SERVER_LOG" 2>&1 &
 
 sleep 2
 echo "[INFO] Server started. PID: $(pgrep -f 'uvicorn main:app')"

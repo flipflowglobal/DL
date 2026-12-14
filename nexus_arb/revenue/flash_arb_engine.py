@@ -12,26 +12,22 @@ Revenue pathway — zero initial capital
 
 Architecture
 ------------
-  1. DEX price feed (Uniswap V3 slot0 + Curve + SushiSwap)
-  2. Bellman-Ford SPFA on -log(price) graph → detect negative-weight cycles
-  3. Pattern recognition filters (GARCH, Markov, Thompson Sampling)
-     decide WHEN to enter (not every cycle is worth executing)
-  4. Gas-adjusted net-profit check before every broadcast
-  5. FlashLoanExecutor encodes the swap path → NexusFlashReceiver.executeArbitrage()
+  1. Live Uniswap V3 pool state (slot0 sqrtPriceX96 + in-range liquidity)
+     for every token pair / fee tier, read through
+     nexus_arb.bellman_ford.BellmanFordScanner (cached ≈ 1 block)
+  2. Fee-inclusive marginal-rate graph, SPFA negative-cycle detection plus
+     bounded DFS over cycles through WETH
+  3. Every candidate is re-simulated with the real loan size through the
+     concentrated-liquidity swap equations; net profit subtracts the Aave
+     premium and gas priced at the node's live ``eth_gasPrice``; USD values
+     use the live WETH/USDC pool price — no hard-coded prices or fees
+  4. Entry filter: online GARCH(1,1) volatility of the live ETH price
+  5. FlashLoanExecutor encodes the swap path → NexusFlashReceiver.initiate()
+     with an on-chain minProfit floor; realised profit is decoded from the
+     FlashExecuted event, never assumed from the estimate
 
-Pattern recognition modules used
----------------------------------
-  GARCHVolatility   : skip low-volatility periods (no spread)
-  MarkovChain       : only trade in "trending" or "breakout" regimes
-  ThompsonSampling  : dynamically weight which DEX pairs to monitor
-  Bellman-Ford SPFA : O(VE) negative-cycle detection on the price graph
-
-Supported DEXes
----------------
-  0 — Uniswap V3      (all fee tiers: 0.01%, 0.05%, 0.3%, 1%)
-  1 — SushiSwap V2/V3
-  2 — Curve Finance   (stable pools: 3pool, FRAX, stETH)
-  3 — Balancer V2     (weighted & stable pools)
+Only Uniswap V3 legs are modelled and executed (the executor has verified
+router addresses for Uniswap V3 only).
 
 Usage
 -----
@@ -45,9 +41,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-import os
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -120,37 +114,49 @@ LIQ_ABI = [{
 }]
 
 
+# Verified decimals for the registries above (needed for USD valuation).
+TOKEN_DECIMALS_ETH: Dict[str, int] = {
+    "WETH": 18, "USDC": 6, "USDT": 6, "DAI": 18, "WBTC": 8, "FRAX": 18, "LINK": 18,
+}
+TOKEN_DECIMALS_ARB: Dict[str, int] = {
+    "WETH": 18, "USDC": 6, "USDT": 6, "DAI": 18, "WBTC": 8, "LINK": 18, "UNI": 18,
+}
+CHAIN_DECIMALS: Dict[int, Dict[str, int]] = {
+    1:     TOKEN_DECIMALS_ETH,
+    42161: TOKEN_DECIMALS_ARB,
+}
+
+
 @dataclass
 class ArbOpportunity:
     path:             List[str]   # token symbols e.g. ["WETH","USDC","DAI","WETH"]
     addresses:        List[str]   # token addresses
-    fees:             List[int]   # Uniswap fee tiers per hop
+    fees:             List[int]   # Uniswap fee tier actually used per hop
     gross_profit_pct: float
     net_profit_usd:   float
     mc_viable_prob:   float       # Monte-Carlo viability [0,1]
     kelly_fraction:   float       # Kelly criterion optimal size fraction
-    borrow_asset:     str         # asset to flash-borrow (first in path)
-    borrow_amount:    int         # wei
-
-
-@dataclass
-class _PriceCache:
-    price:   float
-    liq:     float
-    ts:      float
+    borrow_asset:     str         # address of the flash-borrowed asset (first in path)
+    borrow_amount:    int         # base units of the borrowed asset
+    net_profit_wei:   int = 0     # simulated net profit in borrowed-asset base units
 
 
 # ── GARCH(1,1) volatility estimator ───────────────────────────────────────────
 
 class _GARCH:
-    """Lightweight online GARCH(1,1) for volatility-based entry timing."""
+    """
+    Lightweight online GARCH(1,1) on log returns of successive observations:
+        σ²_t = ω + α·r²_{t−1} + β·σ²_{t−1}
+    ``update`` returns σ_t, the conditional vol of the return just observed.
+    """
     def __init__(self, omega=1e-6, alpha=0.1, beta=0.85) -> None:
         self.omega = omega; self.alpha = alpha; self.beta = beta
-        self.sigma2 = 1e-4
+        self.sigma2 = omega / (1.0 - alpha - beta)
         self._prev_ret = 0.0
+        self.n_obs = 0
 
     def update(self, price: float, prev_price: float) -> float:
-        if prev_price <= 0:
+        if prev_price <= 0 or price <= 0:
             return math.sqrt(self.sigma2)
         ret = math.log(price / prev_price)
         self.sigma2 = (
@@ -159,6 +165,7 @@ class _GARCH:
             + self.beta  * self.sigma2
         )
         self._prev_ret = ret
+        self.n_obs += 1
         return math.sqrt(self.sigma2)
 
     def sigma(self) -> float:
@@ -168,17 +175,21 @@ class _GARCH:
 # ── Thompson Sampling DEX router ──────────────────────────────────────────────
 
 class _ThompsonSampler:
-    """Beta-Bernoulli bandit for prioritising profitable token pairs."""
-    def __init__(self, pairs: List[str]) -> None:
+    """Beta-Bernoulli bandit tracking execution success per token pair."""
+    def __init__(self, pairs: List[str], seed: Optional[int] = None) -> None:
         self._alpha = {p: 1.0 for p in pairs}
         self._beta  = {p: 1.0 for p in pairs}
+        self._rng = np.random.default_rng(seed)
 
     def sample_order(self) -> List[str]:
-        scores = {p: np.random.beta(self._alpha[p], self._beta[p])
+        scores = {p: self._rng.beta(self._alpha[p], self._beta[p])
                   for p in self._alpha}
         return sorted(scores, key=lambda p: scores[p], reverse=True)
 
     def reward(self, pair: str, success: bool) -> None:
+        if pair not in self._alpha:
+            self._alpha[pair] = 1.0
+            self._beta[pair] = 1.0
         if success:
             self._alpha[pair] += 1
         else:
@@ -189,19 +200,20 @@ class _ThompsonSampler:
 
 class FlashArbEngine:
     """
-    Multi-DEX Bellman-Ford flash-arbitrage engine with pattern-recognition
-    entry filters.
+    Uniswap V3 Bellman-Ford flash-arbitrage engine with a volatility entry
+    filter.
 
     Parameters
     ----------
-    w3            : Web3 instance (connected to mainnet or Arbitrum)
+    w3            : Web3 instance (connected to Ethereum mainnet or Arbitrum One)
     tx_manager    : TransactionManager for EIP-1559 broadcast
     flash_executor: FlashLoanExecutor instance (nexus_arb.flash_loan_executor)
-    eth_price_usd : current ETH/USD price (refresh each cycle)
-    loan_amount_eth: flash borrow size in ETH (default 10 ETH)
-    min_profit_usd : minimum net profit per trade (default $10)
+    eth_price_usd : optional last known live ETH/USD price (never a default guess)
+    loan_amount_eth: flash borrow size in WETH (default 10)
+    min_profit_usd : minimum simulated net profit per trade (default $10)
     scan_interval : seconds between graph rebuilds (default 2)
     vol_threshold : minimum GARCH volatility to trade (default 0.001 = 0.1%)
+    scanner       : optional pre-built BellmanFordScanner (tests / reuse)
     """
 
     CACHE_TTL = 12.0  # seconds (≈1 Ethereum block)
@@ -211,11 +223,12 @@ class FlashArbEngine:
         w3: Web3,
         tx_manager,
         flash_executor,
-        eth_price_usd: float = 2000.0,
+        eth_price_usd: Optional[float] = None,
         loan_amount_eth: float = 10.0,
         min_profit_usd: float = 10.0,
         scan_interval: int = 2,
         vol_threshold: float = 0.001,
+        scanner=None,
     ) -> None:
         self.w3              = w3
         self.tx_manager      = tx_manager
@@ -226,14 +239,24 @@ class FlashArbEngine:
         self.scan_interval   = scan_interval
         self.vol_threshold   = vol_threshold
 
-        self.chain_id = w3.eth.chain_id
-        self._tokens  = CHAIN_TOKENS.get(self.chain_id, TOKENS_ETH)
+        self.chain_id = int(w3.eth.chain_id)
+        if self.chain_id not in CHAIN_TOKENS:
+            # Never fall back to another chain's addresses.
+            raise ValueError(f"FlashArbEngine: no verified token registry for chain {self.chain_id}")
+        self._tokens   = CHAIN_TOKENS[self.chain_id]
+        self._decimals = CHAIN_DECIMALS[self.chain_id]
 
-        self._factory = w3.eth.contract(
-            address=Web3.to_checksum_address(UNIV3_FACTORY),
-            abi=FACTORY_ABI,
-        )
-        self._price_cache: Dict[str, _PriceCache] = {}
+        if scanner is None:
+            from nexus_arb.bellman_ford import BellmanFordScanner
+            scanner = BellmanFordScanner(w3=w3, config={
+                "TOKENS": self._tokens,
+                "TOKEN_DECIMALS": self._decimals,
+                "REF_LOAN_ETH": loan_amount_eth,
+                "MIN_NET_PROFIT_USD": min_profit_usd,
+                "SOURCE": "WETH",
+                "USD_TOKEN": "USDC",
+            })
+        self._scanner = scanner
         self._garch       = _GARCH()
         self._prev_price  = 0.0
 
@@ -244,199 +267,29 @@ class FlashArbEngine:
         self._trade_count = 0
         self._total_profit_usd = 0.0
 
-    # ── Price fetching ────────────────────────────────────────────────────────
+    # ── Kelly sizing ──────────────────────────────────────────────────────────
 
-    def _fetch_univ3_price(
-        self, token_a: str, token_b: str, fee: int
-    ) -> Optional[Tuple[float, float]]:
-        """Return (price_a_in_b, liquidity) from Uniswap V3, or None."""
-        try:
-            addr_a = Web3.to_checksum_address(self._tokens[token_a])
-            addr_b = Web3.to_checksum_address(self._tokens[token_b])
-            pool_addr = self._factory.functions.getPool(addr_a, addr_b, fee).call()
-
-            if pool_addr == "0x0000000000000000000000000000000000000000":
-                return None
-
-            pool = self.w3.eth.contract(
-                address=Web3.to_checksum_address(pool_addr),
-                abi=SLOT0_ABI + LIQ_ABI,
-            )
-            slot0 = pool.functions.slot0().call()
-            liq   = pool.functions.liquidity().call()
-
-            if slot0[0] == 0 or liq == 0:
-                return None
-
-            sqrt_price = slot0[0] / Q96
-            price      = sqrt_price ** 2
-
-            # Normalise decimals (USDC=6, most others=18)
-            dec_a = 6 if token_a in ("USDC", "USDT") else 18
-            dec_b = 6 if token_b in ("USDC", "USDT") else 18
-            price_adj = price * (10 ** dec_a) / (10 ** dec_b)
-
-            if token_a > token_b:
-                price_adj = 1.0 / price_adj if price_adj else 0
-
-            return (price_adj, float(liq))
-        except Exception as exc:
-            log.debug("UniV3 price fetch %s→%s fee=%d: %s", token_a, token_b, fee, exc)
-            return None
-
-    def _best_price(self, token_a: str, token_b: str) -> Optional[Tuple[float, float]]:
-        """Return best (price, liquidity) across all fee tiers, with caching."""
-        cache_key = f"{token_a}/{token_b}"
-        cached = self._price_cache.get(cache_key)
-        if cached and (time.monotonic() - cached.ts) < self.CACHE_TTL:
-            return (cached.price, cached.liq)
-
-        best: Optional[Tuple[float, float]] = None
-        for fee in FEE_TIERS:
-            result = self._fetch_univ3_price(token_a, token_b, fee)
-            if result and (best is None or result[1] > best[1]):
-                best = result
-
-        if best:
-            self._price_cache[cache_key] = _PriceCache(
-                price=best[0], liq=best[1], ts=time.monotonic()
-            )
-        return best
-
-    # ── Bellman-Ford on -log(price) graph ────────────────────────────────────
-
-    def _build_graph(self) -> Tuple[Dict[str, Dict[str, float]], Dict[str, Dict[str, float]]]:
-        """Build adjacency dicts: weight[u][v] = -log(price_u_in_v * liq_factor)."""
-        weight: Dict[str, Dict[str, float]] = {t: {} for t in self._tokens}
-        liq_map: Dict[str, Dict[str, float]] = {t: {} for t in self._tokens}
-
-        ordered_pairs = self._sampler.sample_order()
-
-        for pair_str in ordered_pairs:
-            parts = pair_str.split("/")
-            if len(parts) != 2:
-                continue
-            a, b = parts
-            if a not in self._tokens or b not in self._tokens:
-                continue
-
-            result = self._best_price(a, b)
-            if not result or result[0] <= 0:
-                continue
-
-            price, liq = result
-            liq_scale  = math.log(1 + liq / 1e12) if liq > 0 else 0.0
-            w          = -(math.log(price) + liq_scale * 0.01)
-            weight[a][b]  = w
-            liq_map[a][b] = liq
-
-        return weight, liq_map
-
-    def _spfa(
-        self, weight: Dict[str, Dict[str, float]]
-    ) -> Optional[List[str]]:
+    @staticmethod
+    def _kelly(prob: float, win_usd: float, loss_usd: float) -> float:
         """
-        Shortest-Path Faster Algorithm (Bellman-Ford variant).
-        Returns a negative-weight cycle (list of token symbols) or None.
+        Quarter-Kelly fraction for a binary bet that wins ``win_usd`` with
+        probability ``prob`` and loses ``loss_usd`` otherwise:
+            f* = p/L − (1 − p)/W  (as a fraction of the amount at risk),
+        i.e. f* = p − (1 − p)/b with odds b = W/L.  Capped to [0, 1].
         """
-        tokens = list(weight.keys())
-        n      = len(tokens)
-        idx    = {t: i for i, t in enumerate(tokens)}
-
-        dist  = [0.0] * n
-        prev  = [-1]  * n
-        in_q  = [False] * n
-        count = [0]   * n
-
-        from collections import deque
-        queue = deque(range(n))
-        for i in range(n):
-            in_q[i] = True
-
-        while queue:
-            u = queue.popleft()
-            in_q[u] = False
-            tu = tokens[u]
-
-            for tv, w in weight.get(tu, {}).items():
-                v = idx[tv]
-                if dist[u] + w < dist[v] - 1e-10:
-                    dist[v] = dist[u] + w
-                    prev[v] = u
-                    count[v] += 1
-                    if count[v] >= n:
-                        # Negative cycle detected — trace it
-                        visited = [False] * n
-                        node = v
-                        for _ in range(n):
-                            node = prev[node]
-                        cycle_node = node
-                        cycle: List[str] = []
-                        cur = cycle_node
-                        while True:
-                            cycle.append(tokens[cur])
-                            cur = prev[cur]
-                            if cur == cycle_node and len(cycle) > 1:
-                                break
-                        cycle.append(tokens[cycle_node])
-                        cycle.reverse()
-                        return cycle
-                    if not in_q[v]:
-                        queue.append(v)
-                        in_q[v] = True
-
-        return None
-
-    # ── Profit calculation ────────────────────────────────────────────────────
-
-    def _calc_profit(
-        self,
-        cycle: List[str],
-        weight: Dict[str, Dict[str, float]],
-        loan_eth: float,
-    ) -> Tuple[float, float, float]:
-        """Return (gross_pct, net_usd, mc_prob)."""
-        log_sum = 0.0
-        for i in range(len(cycle) - 1):
-            a, b = cycle[i], cycle[i + 1]
-            log_sum += weight.get(a, {}).get(b, 0.0)
-
-        gross_ratio   = math.exp(-log_sum) - 1.0
-        flash_fee     = AAVE_FEE
-
-        # Gas estimate: ~300k gas per hop
-        n_hops   = len(cycle) - 1
-        gas_gwei = float(os.getenv("DEFAULT_PRIORITY_FEE_GWEI", "2")) + 15.0
-        gas_eth  = gas_gwei * GWEI * (300_000 * n_hops) / WAD
-        gas_usd  = gas_eth * self.eth_price_usd
-
-        loan_usd  = loan_eth * self.eth_price_usd
-        gross_usd = loan_usd * gross_ratio
-        net_usd   = gross_usd - (loan_usd * flash_fee) - gas_usd
-
-        # Monte-Carlo viability: sample 200 price perturbations
-        rng      = np.random.default_rng()
-        sigma    = self._garch.sigma()
-        perturbs = rng.normal(0, sigma, 200)
-        mc_wins  = float(np.mean(gross_ratio + perturbs > flash_fee + gas_usd / loan_usd))
-
-        return (gross_ratio * 100.0, net_usd, mc_wins)
-
-    def _kelly(self, prob: float, net_usd: float, loan_usd: float) -> float:
-        """Kelly criterion fraction f* = p/l - (1-p)/b."""
-        if loan_usd <= 0 or net_usd <= 0:
+        if win_usd <= 0 or loss_usd <= 0:
             return 0.0
-        b = net_usd / loan_usd
-        f = prob / (1.0 / b) - (1.0 - prob) / b if b > 0 else 0.0
-        return max(0.0, min(f * 0.25, 1.0))  # quarter-Kelly, capped
+        p = min(max(float(prob), 0.0), 1.0)
+        b = win_usd / loss_usd
+        f = p - (1.0 - p) / b
+        return max(0.0, min(f * 0.25, 1.0))
 
     # ── Entry filter: pattern recognition ────────────────────────────────────
 
     def _should_trade(self, eth_price: float) -> Tuple[bool, str]:
         """
-        Apply pattern-recognition filters before executing any trade.
-
-        Returns (should_trade, reason).
+        Volatility gate: update GARCH with the live ETH price and require
+        σ ≥ vol_threshold (no dislocations are expected in a dead market).
         """
         vol = self._garch.update(eth_price, self._prev_price)
         self._prev_price = eth_price
@@ -448,59 +301,111 @@ class FlashArbEngine:
 
     # ── Scan cycle ────────────────────────────────────────────────────────────
 
-    def scan(self, eth_price: float) -> Optional[ArbOpportunity]:
+    def scan(self, eth_price: Optional[float] = None) -> Optional[ArbOpportunity]:
         """
-        Run one full scan cycle.
+        Run one full scan on live pool state and return the best executable
+        WETH-borrowing opportunity, or None.
 
-        Builds the price graph, runs Bellman-Ford, applies pattern filters,
-        and returns the best ArbOpportunity or None.
+        ``eth_price`` (live ETH/USD from an external feed) only drives the
+        volatility filter; profit is valued with the on-chain WETH/USDC pool
+        price from the same graph.  When it is None the pool price is used.
         """
-        self.eth_price_usd = eth_price
-        weight, _ = self._build_graph()
-        cycle     = self._spfa(weight)
+        graph = self._scanner.build_graph_sync()
+        if not graph:
+            log.warning("FlashArbEngine: no live pool data — skipping scan")
+            return None
+        pool_eth_usd = self._scanner.usd_price(graph, "WETH")
+        if pool_eth_usd is None or pool_eth_usd <= 0:
+            log.warning("FlashArbEngine: no live WETH/USDC pool price — skipping scan")
+            return None
+        ref_price = float(eth_price) if eth_price else pool_eth_usd
+        self.eth_price_usd = ref_price
 
-        if not cycle:
+        gate, reason = self._should_trade(ref_price)
+
+        try:
+            gas_price_wei = int(self.w3.eth.gas_price)
+        except Exception as exc:
+            log.warning("FlashArbEngine: gas price unavailable (%s) — skipping scan", exc)
             return None
 
-        # The engine is parameterised by a single ETH-denominated loan size
-        # (self.loan_amount_eth), so only cycles that flash-borrow WETH are
-        # executable. Reject anything else rather than submit a 0-amount
-        # flash loan (which would revert on-chain, but should never be
-        # attempted in the first place).
-        if cycle[0] != "WETH":
-            log.debug("Cycle %s does not start with WETH — skipping (unsupported borrow asset)", cycle)
+        routes = self._scanner.evaluate_graph(graph, gas_price_wei)
+        if not routes:
             return None
-
-        loan_eth               = self.loan_amount_eth
-        gross_pct, net_usd, mc = self._calc_profit(cycle, weight, loan_eth)
-
-        if net_usd < self.min_profit_usd:
-            log.debug("Cycle found but net $%.2f < min $%.2f", net_usd, self.min_profit_usd)
-            return None
-
-        gate, reason = self._should_trade(eth_price)
         if not gate:
             log.debug("Pattern filter blocked trade: %s", reason)
             return None
 
-        kelly = self._kelly(mc, net_usd, loan_eth * eth_price)
-        borrow_token = cycle[0]
-        borrow_addr  = self._tokens.get(borrow_token, "")
-        borrow_amt   = Web3.to_wei(loan_eth, "ether")
+        best = routes[0]
+        loan_usd = best.flash_amount_wei / 10 ** self._decimals["WETH"] * pool_eth_usd
+        # Downside if the trade executes at the on-chain floor of zero profit
+        # is the gas already spent; use the route's cost in USD as the loss leg.
+        gas_cost_usd = max(loan_usd * best.gross_profit_pct / 100.0 - best.net_profit_usd
+                           - loan_usd * AAVE_FEE, 1e-9)
+        kelly = self._kelly(best.mc_viable_prob, best.net_profit_usd, gas_cost_usd)
 
         return ArbOpportunity(
-            path=cycle,
-            addresses=[self._tokens.get(t, "") for t in cycle],
-            fees=[500] * (len(cycle) - 1),  # default 0.05% tier
-            gross_profit_pct=gross_pct,
-            net_profit_usd=net_usd,
-            mc_viable_prob=mc,
+            path=list(best.path),
+            addresses=list(best.addresses),
+            fees=list(best.fees),
+            gross_profit_pct=best.gross_profit_pct,
+            net_profit_usd=best.net_profit_usd,
+            mc_viable_prob=best.mc_viable_prob,
             kelly_fraction=kelly,
-            borrow_asset=borrow_addr,
-            borrow_amount=borrow_amt,
+            borrow_asset=best.flash_asset,
+            borrow_amount=int(best.flash_amount_wei),
+            net_profit_wei=int(best.net_profit_wei),
         )
 
     # ── Main loop ─────────────────────────────────────────────────────────────
+
+    def _live_eth_price(self) -> Optional[float]:
+        try:
+            from engine.market_data import MarketData
+            price = MarketData().get_price()
+        except Exception as exc:
+            log.debug("MarketData unavailable: %s", exc)
+            return None
+        return float(price) if price else None
+
+    def _execute(self, opp: ArbOpportunity, eth_price: float) -> None:
+        # require on-chain profit >= 50% of the simulated estimate (WETH wei)
+        min_profit_wei = max(int(opp.net_profit_wei) // 2, 0)
+        pair = f"{opp.path[0]}/{opp.path[1]}"
+        try:
+            receipt = self.flash_executor.execute_route(
+                addresses=opp.addresses,
+                fees=opp.fees,
+                borrow_amount_wei=opp.borrow_amount,
+                min_profit_wei=min_profit_wei,
+                dry_run=False,
+            )
+        except Exception as exc:
+            log.error("Execution failed: %s", exc)
+            self._sampler.reward(pair, success=False)
+            return
+        if not receipt:
+            self._sampler.reward(pair, success=False)
+            return
+        realised_wei = None
+        decoder = getattr(self.flash_executor, "realised_profit_from_receipt", None)
+        if callable(decoder):
+            realised_wei = decoder(receipt)
+        if realised_wei is None:
+            log.error("Execution receipt carries no FlashExecuted event (reverted?) tx=%s",
+                      getattr(receipt, "tx_hash", "?"))
+            self._sampler.reward(pair, success=False)
+            return
+        realised_usd = realised_wei / 10 ** self._decimals["WETH"] * eth_price
+        self._trade_count      += 1
+        self._total_profit_usd += realised_usd
+        self._profit_history.append(realised_usd)
+        self._sampler.reward(pair, success=realised_wei > 0)
+        log.info(
+            "EXECUTED | tx=%s | realised=$%.2f | total_profit=$%.2f | trades=%d",
+            str(getattr(receipt, "tx_hash", ""))[:18] + "…",
+            realised_usd, self._total_profit_usd, self._trade_count,
+        )
 
     async def run(self, dry_run: bool = True) -> None:
         """
@@ -517,14 +422,8 @@ class FlashArbEngine:
 
         while True:
             try:
-                # Fetch live ETH price
-                try:
-                    from engine.market_data import MarketData
-                    eth_price = MarketData().get_price() or self.eth_price_usd
-                except Exception:
-                    eth_price = self.eth_price_usd
-
-                opp = self.scan(eth_price)
+                eth_price = self._live_eth_price()
+                opp = await asyncio.get_running_loop().run_in_executor(None, self.scan, eth_price)
 
                 if opp:
                     log.info(
@@ -535,39 +434,10 @@ class FlashArbEngine:
                         opp.mc_viable_prob * 100,
                         opp.kelly_fraction,
                     )
-
                     if dry_run:
                         log.info("[DRY_RUN] Would execute %d-hop flash arb", len(opp.path) - 1)
                     else:
-                        try:
-                            min_profit_wei = int(
-                                (opp.net_profit_usd / max(eth_price, 1e-9)) * WAD * 0.5
-                            )  # require on-chain profit >= 50% of the off-chain estimate
-                            receipt = self.flash_executor.execute_route(
-                                addresses=opp.addresses,
-                                fees=opp.fees,
-                                borrow_amount_wei=opp.borrow_amount,
-                                min_profit_wei=max(min_profit_wei, 0),
-                                dry_run=False,
-                            )
-                            if receipt:
-                                self._trade_count     += 1
-                                self._total_profit_usd += opp.net_profit_usd
-                                self._profit_history.append(opp.net_profit_usd)
-                                self._sampler.reward(
-                                    f"{opp.path[0]}/{opp.path[1]}", success=True
-                                )
-                                log.info(
-                                    "EXECUTED | tx=%s | total_profit=$%.2f | trades=%d",
-                                    receipt.tx_hash[:18] + "…",
-                                    self._total_profit_usd,
-                                    self._trade_count,
-                                )
-                        except Exception as exc:
-                            log.error("Execution failed: %s", exc)
-                            self._sampler.reward(
-                                f"{opp.path[0]}/{opp.path[1]}", success=False
-                            )
+                        self._execute(opp, self.eth_price_usd)
                 else:
                     log.debug("No profitable arbitrage cycle this scan")
 
@@ -577,7 +447,7 @@ class FlashArbEngine:
             await asyncio.sleep(self.scan_interval)
 
     def stats(self) -> dict:
-        """Return performance statistics."""
+        """Return performance statistics (realised, from on-chain events)."""
         return {
             "trade_count":       self._trade_count,
             "total_profit_usd":  round(self._total_profit_usd, 2),

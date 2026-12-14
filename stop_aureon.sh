@@ -2,6 +2,6 @@
 
 echo "Stopping AUREON..."
 
-pkill -f uvicorn
+pkill -f "uvicorn main:app" || true
 
 echo "AUREON stopped"

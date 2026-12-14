@@ -150,17 +150,20 @@ step "Solidity compiler (4-layer ARM64 chain)"
 if [[ $SKIP_SOLIDITY -eq 1 ]]; then
     info "Skipped via --skip-solidity flag"
 else
-    if "$PIP" install "py-solc-x>=2.0.0" --quiet 2>/dev/null; then
-        info "py-solc-x installed — Layer 1 (ARM64 binary auto-inject) active"
+    # solc-bin publishes no Android/aarch64 builds, so on Termux compiler.py
+    # uses the packaged native compiler (pkg install solidity).
+    if command -v solc >/dev/null 2>&1 || pkg install -y solidity >/dev/null 2>&1; then
+        info "solc available: $(solc --version 2>/dev/null | tail -1)"
     else
-        warn "py-solc-x unavailable on this device"
-        warn "compiler.py will use: Layer 2 (ARM64 download) → Layer 3 (Remix API) → Layer 4 (embedded bytecode)"
+        warn "Could not install the 'solidity' package — compiler.py needs a solc binary"
+        warn "Install manually: pkg install solidity   (or set SOLC_BINARY=/path/to/solc)"
     fi
+    "$PIP" install "py-solc-x>=2.0.0" --quiet 2>/dev/null || true
 
     if ask "Run a Solidity compile smoke-test now? (optional)"; then
         "$PYTHON" compiler.py --compile-only \
             && info "Solidity compile OK" \
-            || warn "Compile test used fallback — that is normal on ARM64"
+            || warn "Compile test failed — see the error above (is solc installed?)"
     else
         info "Skipped — run anytime: python compiler.py --compile-only"
     fi
@@ -237,7 +240,7 @@ echo "    python trade.py                         # paper trading"
 echo "    python flashloan_terminal.py            # flash loan terminal"
 echo "    python flashloan_terminal.py --auto     # continuous arb scan"
 echo "    python check_balance.py                 # check wallet balance"
-echo "    uvicorn main:app --host 0.0.0.0 --port 8000"
+echo "    uvicorn main:app --host 127.0.0.1 --port 8000   # API_HOST=0.0.0.0 only behind auth"
 echo "    python -m kernel.watchdog_kernel        # full 174-agent kernel"
 echo
 echo "  Re-verify anytime:"

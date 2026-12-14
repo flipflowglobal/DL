@@ -86,20 +86,21 @@ class PairsTrader:
         self._beta: Optional[float] = None
         self._in_position: Optional[Signal] = None
 
-    def _estimate_beta(self) -> float:
-        """OLS hedge ratio β = Cov(X,Y)/Var(X)."""
+    def _estimate_beta(self) -> Optional[float]:
+        """OLS hedge ratio β = Cov(X,Y)/Var(X) over the window; None if X is flat."""
         X = np.asarray(self._X_hist[-self.window:], dtype=float)
         Y = np.asarray(self._Y_hist[-self.window:], dtype=float)
         Xc = X - X.mean()
         var_X = float(Xc @ Xc)
-        if var_X < 1e-12:
-            return 1.0
+        if var_X <= 1e-12 * max(float(X @ X), 1e-300):
+            return None
         return float(Xc @ (Y - Y.mean())) / var_X
 
     def _ou_params(self, spreads: np.ndarray) -> Tuple[float, float, float]:
         """
-        Estimate OU parameters via OLS on dS = a + b·S_{t-1}.
-        κ = -b,  μ = -a/b,  σ = std(residuals)
+        Estimate discrete OU parameters via OLS on ΔS_t = a + b·S_{t-1} + e_t.
+        κ = −b (per period), μ = −a/b, σ = std(e).  When b ≥ 0 the spread
+        shows no mean reversion: κ = 0 and μ = sample mean.
         """
         S  = spreads
         dS = np.diff(S)
@@ -107,46 +108,67 @@ class PairsTrader:
         if len(S_lag) < 5:
             return 0.0, float(np.mean(S)), float(np.std(S))
         Sl = S_lag - S_lag.mean()
-        b  = float(Sl @ dS) / (float(Sl @ Sl) + 1e-12)
+        den = float(Sl @ Sl)
+        if den <= 0:
+            return 0.0, float(np.mean(S)), 0.0
+        b  = float(Sl @ dS) / den
         a  = float(np.mean(dS)) - b * float(np.mean(S_lag))
-        kappa = max(-b, 1e-6)
-        mu    = -a / (b + 1e-12)
         resid = dS - (a + b * S_lag)
         sigma = float(np.std(resid))
-        return kappa, mu, sigma
+        if b >= 0:
+            return 0.0, float(np.mean(S)), sigma
+        return -b, -a / b, sigma
 
     def update(self, price_x: float, price_y: float) -> SpreadState:
         """
         Feed new price pair; returns spread state and trading signal.
+
+        During warm-up (fewer than ``min_obs`` pairs) or when the hedge ratio
+        is undefined (flat X), numeric fields are NaN and the signal is HOLD —
+        no placeholder values are invented.
         """
+        price_x, price_y = float(price_x), float(price_y)
+        if not (math.isfinite(price_x) and math.isfinite(price_y)):
+            raise ValueError("PairsTrader.update: prices must be finite")
         self._X_hist.append(price_x)
         self._Y_hist.append(price_y)
+        # bound memory: only the rolling window is ever used
+        if len(self._X_hist) > self.window:
+            del self._X_hist[: len(self._X_hist) - self.window]
+            del self._Y_hist[: len(self._Y_hist) - self.window]
 
-        if len(self._X_hist) < self.min_obs:
+        nan = float("nan")
+        beta = self._estimate_beta() if len(self._X_hist) >= self.min_obs else None
+        if beta is None:
             return SpreadState(
-                spread=0.0, mean=0.0, std=1.0, z_score=0.0,
-                beta=1.0, signal=Signal.HOLD, kappa=0.0, half_life=float("inf"),
+                spread=nan, mean=nan, std=nan, z_score=nan,
+                beta=nan, signal=Signal.HOLD, kappa=0.0, half_life=float("inf"),
             )
+        self._beta = beta
 
-        self._beta = self._estimate_beta()
-        spread = price_y - self._beta * price_x
-        self._spreads.append(spread)
+        # Spread series over the window with the CURRENT hedge ratio, so the
+        # OU fit is not contaminated by spreads built with stale betas.
+        X = np.asarray(self._X_hist, dtype=float)
+        Y = np.asarray(self._Y_hist, dtype=float)
+        S_arr = Y - beta * X
+        self._spreads = S_arr.tolist()
+        spread = float(S_arr[-1])
+        kappa, mu, _sigma = self._ou_params(S_arr)
+        std_s = float(np.std(S_arr))
 
-        S_arr = np.asarray(self._spreads[-self.window:], dtype=float)
-        kappa, mu, sigma = self._ou_params(S_arr)
-        std_s = float(np.std(S_arr)) if len(S_arr) > 1 else 1.0
-
-        z = (spread - mu) / (std_s + 1e-12)
+        z = (spread - mu) / std_s if std_s > 0 else 0.0
         half_life = math.log(2) / kappa if kappa > 0 else float("inf")
 
-        signal = self._classify_signal(z)
+        signal = self._classify_signal(z, mean_reverting=kappa > 0)
         return SpreadState(
             spread=spread, mean=mu, std=std_s, z_score=z,
-            beta=self._beta, signal=signal, kappa=kappa, half_life=half_life,
+            beta=beta, signal=signal, kappa=kappa, half_life=half_life,
         )
 
-    def _classify_signal(self, z: float) -> Signal:
+    def _classify_signal(self, z: float, mean_reverting: bool = True) -> Signal:
         if self._in_position is None:
+            if not mean_reverting:
+                return Signal.HOLD          # never open a position on a non-reverting spread
             if z < -self.z_entry:
                 self._in_position = Signal.ENTER_LONG
                 return Signal.ENTER_LONG
@@ -172,7 +194,7 @@ class PairsTrader:
         ADF test statistic for spread stationarity (simplified).
         More negative = stronger evidence of mean reversion.
         """
-        if len(self._spreads) < 20:
+        if len(self._spreads) < 20:       # requires window >= 20
             return None
         S = np.asarray(self._spreads[-self.window:], dtype=float)
         dS = np.diff(S)
@@ -182,5 +204,8 @@ class PairsTrader:
             return None
         b = float(S_lag @ dS) / denom
         resid = dS - b * S_lag
-        se = math.sqrt(float(resid @ resid) / (len(resid) - 1 + 1e-12)) / math.sqrt(denom)
+        dof = len(resid) - 2                 # intercept + slope estimated
+        if dof <= 0:
+            return None
+        se = math.sqrt(float(resid @ resid) / dof) / math.sqrt(denom)
         return b / (se + 1e-12)

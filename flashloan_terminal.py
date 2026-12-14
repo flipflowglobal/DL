@@ -26,7 +26,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import signal
 import time
 from datetime import datetime, timezone
@@ -59,6 +58,43 @@ from engine.risk_manager import RiskManager
 from engine.arbitrage.arbitrage_scanner import ArbitrageScanner
 from engine.dex.liquidity_monitor import LiquidityMonitor
 from nexus_arb.algorithms.bellman_ford import BellmanFordArb
+from scripts.chain_helpers import mask_rpc_url
+
+# Aave V3 flash-loan premium (FLASHLOAN_PREMIUM_TOTAL) in basis points.
+# 5 bps on Ethereum / Arbitrum V3 markets; override if governance changes it.
+FLASH_PREMIUM_BPS = float(os.getenv("FLASH_PREMIUM_BPS", "5"))
+
+
+def net_profit_estimate(
+    profit_ratio: float,
+    borrow_eth: float,
+    eth_price_usd: float,
+    premium_bps: float = FLASH_PREMIUM_BPS,
+    gas_cost_usd: float = 0.0,
+) -> dict:
+    """
+    Expected net result of a flash-loan cycle.
+
+    *profit_ratio* is the product of executable (fee-inclusive) quotes along
+    the cycle, so DEX fees are already in it; the flash-loan premium and gas
+    are deducted here. Returns WETH and USD figures; values may be negative.
+    """
+    if borrow_eth <= 0:
+        raise ValueError("borrow amount must be > 0")
+    if eth_price_usd <= 0:
+        raise ValueError("eth price must be > 0")
+    gross_eth = (profit_ratio - 1.0) * borrow_eth
+    premium_eth = borrow_eth * premium_bps / 10_000.0
+    gas_eth = gas_cost_usd / eth_price_usd
+    net_eth = gross_eth - premium_eth - gas_eth
+    return {
+        "gross_eth": gross_eth,
+        "premium_eth": premium_eth,
+        "gas_eth": gas_eth,
+        "net_eth": net_eth,
+        "net_usd": net_eth * eth_price_usd,
+        "net_pct": net_eth / borrow_eth * 100.0,
+    }
 
 
 # ── ANSI colour helpers ──────────────────────────────────────────────────────
@@ -81,8 +117,11 @@ def _c(text: str, colour: str) -> str:
 def _load_wallet_address() -> str:
     vault = os.path.join(os.path.dirname(__file__), "vault", "wallet.json")
     if os.path.exists(vault):
-        with open(vault) as f:
-            return json.load(f)["address"]
+        try:
+            with open(vault, encoding="utf-8") as f:
+                return json.load(f)["address"]
+        except (OSError, ValueError, KeyError) as exc:
+            return f"vault/wallet.json unreadable ({exc})"
     return os.getenv("WALLET_ADDRESS", "NOT CONFIGURED")
 
 
@@ -154,7 +193,10 @@ class FlashLoanTerminal:
             max_daily_trades=int(os.getenv("MAX_DAILY_TRADES", "20")),
             max_position_usd=float(os.getenv("MAX_POSITION_USD", "2000")),
         )
-        self.arb        = ArbitrageScanner(rpc_url=_rpc_url())
+        # Quote at the real borrow size so slippage in the quotes matches the
+        # trade that would be executed (1 ETH when borrowing is disabled).
+        quote_size = FLASH_LOAN_AMOUNT if FLASH_LOAN_AMOUNT > 0 else 1.0
+        self.arb        = ArbitrageScanner(rpc_url=_rpc_url(), quote_size_eth=quote_size)
         self.liquidity  = LiquidityMonitor()
         self.bellman    = BellmanFordArb()
         self.running    = True
@@ -241,46 +283,49 @@ class FlashLoanTerminal:
         if dex_price is not None:
             print(f"  DEX price: {_c(f'${dex_price:,.2f}', _BOLD)}")
 
-        # Populate Bellman-Ford graph
+        # Populate the Bellman-Ford graph with EXECUTABLE quotes only. The
+        # scanner's sell/buy prices come from on-chain quoter calls at the
+        # borrow size, so venue fees and price impact are already included.
+        # Fee-free mid prices (dex_price) are deliberately NOT added as edges:
+        # mixing a mid price with a quoted leg fabricates cycles that cannot
+        # be executed.
         self.bellman.clear()
 
-        if dex_price and eth_price:
-            self.bellman.add_edge("WETH", "USDC", dex_price, "uniswap_v3")
-            self.bellman.add_edge("USDC", "WETH", 1.0 / dex_price, "uniswap_v3")
-
-            # Add cross-DEX edges from ArbitrageScanner
-            opps = self.arb.scan(eth_price)
-            if opps:
-                for o in opps:
-                    spread = o.get("spread_pct", 0)
-                    if spread > 0.1 and o.get("sell_price") and o.get("buy_price"):
-                        sell_dex = o.get("sell_on", "sushiswap")
-                        buy_dex = o.get("buy_on", "uniswap_v3")
-                        self.bellman.add_edge("WETH", "USDC", o["sell_price"], sell_dex)
-                        self.bellman.add_edge("USDC", "WETH", 1.0 / o["buy_price"], buy_dex)
-                        print(f"  {_c('DEX spread', _CYAN)}: {o['buy_on']} → {o['sell_on']} "
-                              f"({o['spread_pct']:.3f}%)")
+        opps = self.arb.scan(eth_price)
+        for o in opps or []:
+            if o.get("sell_price") and o.get("buy_price"):
+                self.bellman.add_edge("WETH", "USDC", o["sell_price"], o.get("sell_on", "?"))
+                self.bellman.add_edge("USDC", "WETH", 1.0 / o["buy_price"], o.get("buy_on", "?"))
+                print(f"  {_c('DEX spread', _CYAN)}: sell {o.get('sell_on')} / buy back "
+                      f"{o.get('buy_on')} ({o.get('spread_pct', 0):.3f}% after DEX fees)")
 
         # Run Bellman-Ford
         result = self.bellman.find_best_arbitrage()
 
         if result.has_cycle and result.profit_ratio > 1.0:
-            profit_pct = (result.profit_ratio - 1.0) * 100.0
-            est_profit_usd = profit_pct / 100.0 * FLASH_LOAN_AMOUNT * (eth_price or 0)
+            borrow = FLASH_LOAN_AMOUNT if FLASH_LOAN_AMOUNT > 0 else 1.0
+            est = net_profit_estimate(
+                result.profit_ratio, borrow, eth_price, gas_cost_usd=GAS_BUDGET_USD,
+            )
+            profit_pct = est["net_pct"]
+            est_profit_usd = est["net_usd"]
+            colour = _GREEN if est_profit_usd > 0 else _YELLOW
 
             print()
-            print(f"  {_c('⚡ ARBITRAGE DETECTED', _GREEN)}")
+            print(f"  {_c('⚡ CYCLE DETECTED', colour)}")
             print(f"  Cycle        : {' → '.join(result.cycle)}")
-            print(f"  Profit ratio : {result.profit_ratio:.6f}")
-            print(f"  Est. profit  : {_c(f'{profit_pct:.4f}%', _GREEN)} "
-                  f"(~${est_profit_usd:.2f} on {FLASH_LOAN_AMOUNT} ETH)")
+            print(f"  Profit ratio : {result.profit_ratio:.6f} (after DEX fees)")
+            print(f"  Est. net     : {_c(f'{profit_pct:.4f}%', colour)} "
+                  f"(~${est_profit_usd:.2f} on {borrow} ETH after "
+                  f"{FLASH_PREMIUM_BPS:g} bps flash premium and ${GAS_BUDGET_USD} gas budget)")
 
             return {
-                "status": "opportunity",
+                "status": "opportunity" if est_profit_usd > 0 else "unprofitable",
                 "eth_price": eth_price,
                 "result": result,
                 "profit_pct": profit_pct,
                 "est_profit_usd": est_profit_usd,
+                "est_net_eth": est["net_eth"],
             }
         else:
             print(f"  {_c('No profitable cycle detected', _DIM)}")
@@ -305,6 +350,10 @@ class FlashLoanTerminal:
         result = scan_result["result"]
         eth_price = scan_result["eth_price"]
         est_profit = scan_result["est_profit_usd"]
+
+        if FLASH_LOAN_AMOUNT <= 0:
+            print(f"\n  {_c('[RISK]', _YELLOW)} FLASH_LOAN_AMOUNT_ETH is 0 — execution disabled")
+            return None
 
         # Risk checks
         if not self.risk.can_trade():
@@ -341,18 +390,21 @@ class FlashLoanTerminal:
         try:
             # On-chain profit floor (WETH wei): require realised net profit to
             # be at least half the off-chain estimate so an MEV-eroded trade
-            # reverts on-chain instead of burning gas for ~0 gain.
-            min_profit_wei = int(
-                (est_profit / max(eth_price or 0, 1e-9)) * 1e18 * 0.5
-            ) if eth_price else 0
+            # reverts on-chain instead of burning gas for ~0 gain. Never 0.
+            min_profit_wei = max(int(scan_result.get("est_net_eth", 0.0) * 1e18 * 0.5), 1)
             receipt = self.flash_executor.execute_from_result(
                 result,
                 borrow_amount_eth=FLASH_LOAN_AMOUNT,
                 dry_run=DRY_RUN,
-                min_profit_wei=max(min_profit_wei, 0),
+                min_profit_wei=min_profit_wei,
             )
 
-            if receipt and hasattr(receipt, "tx_hash"):
+            if receipt is not None and hasattr(receipt, "tx_hash"):
+                if int(getattr(receipt, "status", 0)) != 1:
+                    self.risk.record_trade()
+                    print(f"  {_c('✗ TX REVERTED', _RED)}: {receipt.tx_hash}  "
+                          f"block={getattr(receipt, 'block_number', '?')}")
+                    return None
                 self.portfolio.log_trade("FLASH_ARB", eth_price, FLASH_LOAN_AMOUNT, receipt.tx_hash)
                 self.risk.record_trade()
                 tx_short = receipt.tx_hash[:18] + "…"
@@ -381,12 +433,10 @@ class FlashLoanTerminal:
             if scan["status"] == "opportunity":
                 self.execute_flash_loan(scan)
 
-            # Portfolio summary
-            summary = self.portfolio.summary()
-            print(f"  {_c('PORTFOLIO', _BOLD)}: ${summary['balance_usd']:,.2f} USD  "
-                  f"{summary['balance_eth']:.4f} ETH  "
-                  f"P&L: ${summary['pnl_usd']:+.2f}  "
-                  f"Trades: {summary['trade_count']}")
+            # Session summary — flash-loan P&L is realised on-chain in the
+            # receiver contract, so only the count of confirmed txs is shown.
+            print(f"  {_c('SESSION', _BOLD)}: confirmed flash-loan txs: "
+                  f"{len(self.portfolio.trades)}")
             print()
 
             for _ in range(SCAN_INTERVAL, 0, -1):
@@ -429,32 +479,30 @@ class FlashLoanTerminal:
         eth_price = self.market.get_price()
         dex_price = self.liquidity.get_price()
         print(f"  {_c('Market', _BOLD)}")
-        print(f"    ETH/USD (CoinGecko) : ${eth_price:,.2f}" if eth_price else
-              "    ETH/USD (CoinGecko) : unavailable")
-        print(f"    ETH/USD (DEX)       : ${dex_price:,.2f}" if dex_price else
-              "    ETH/USD (DEX)       : unavailable")
+        print(f"    ETH/USD (market feed) : ${eth_price:,.2f}" if eth_price else
+              "    ETH/USD (market feed) : unavailable")
+        dex_src = getattr(self.liquidity, "last_source", None) or "dex"
+        print(f"    ETH/USD ({dex_src:<11}) : ${dex_price:,.2f}" if dex_price else
+              "    ETH/USD (dex)         : unavailable")
 
         print()
 
-        # Portfolio
-        summary = self.portfolio.summary()
-        print(f"  {_c('Portfolio', _BOLD)}")
-        print(f"    USD balance : ${summary['balance_usd']:,.2f}")
-        print(f"    ETH balance : {summary['balance_eth']:.6f}")
-        print(f"    Total P&L   : ${summary['pnl_usd']:+.2f} ({summary['pnl_pct']:+.3f}%)")
-        print(f"    Trades      : {summary['trade_count']}")
+        print(f"  {_c('Session', _BOLD)}")
+        print(f"    Confirmed flash-loan txs : {len(self.portfolio.trades)}")
 
         print()
 
-        # On-chain profit (if executor available)
+        # On-chain profit (if executor available) — summed from the receiver's
+        # FlashExecuted events, the only source of truth for realised profit.
         if self.flash_executor:
+            print(f"  {_c('On-chain', _BOLD)}")
             try:
-                on_chain_profit = self.flash_executor.total_profit_eth()
-                print(f"  {_c('On-chain', _BOLD)}")
-                print("    Total profit (contract): %.6f ETH" % on_chain_profit)
-                print()
-            except Exception:
-                pass
+                profit_wei = self.flash_executor.total_profit_wei()
+                print(f"    Realised profit (FlashExecuted events): {profit_wei} base units "
+                      f"(= {profit_wei / 1e18:.6f} for 18-decimal assets)")
+            except Exception as exc:
+                print(f"    Realised profit: unavailable ({exc})")
+            print()
 
     # ── Trade history ────────────────────────────────────────────────────────
 
@@ -496,7 +544,7 @@ class FlashLoanTerminal:
 
         configs = [
             ("Network", _chain_name()),
-            ("RPC URL", _mask(_rpc_url() or "NOT SET")),
+            ("RPC URL", mask_rpc_url(_rpc_url())),
             ("Wallet", _load_wallet_address()),
             ("Private Key", "✓ loaded" if _has_private_key() else "NOT SET"),
             ("Flash Receiver", _flash_receiver()),
@@ -522,11 +570,7 @@ class FlashLoanTerminal:
         """Save trade log and print final summary."""
         print()
         print(f"  {_c('── Final Summary ──', _BOLD)}")
-        final = self.portfolio.summary()
-        print(f"    USD balance : ${final['balance_usd']:,.2f}")
-        print(f"    ETH balance : {final['balance_eth']:.6f}")
-        print(f"    Total P&L   : ${final['pnl_usd']:+.2f}")
-        print(f"    Trades      : {final['trade_count']}")
+        print(f"    Confirmed flash-loan txs : {len(self.portfolio.trades)}")
         print()
 
         if self.portfolio.trades:
@@ -542,15 +586,8 @@ class FlashLoanTerminal:
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 def _mask(url: str) -> str:
-    """Mask API keys in URLs for display."""
-    if re.search(r"https?://[^/]*\.alchemy\.com/v2/", url, re.IGNORECASE):
-        parts = url.split("/v2/")
-        key = parts[1] if len(parts) > 1 else ""
-        if len(key) > 8:
-            return f"{parts[0]}/v2/{key[:4]}…{key[-4:]}"
-    if len(url) > 60:
-        return url[:57] + "…"
-    return url
+    """Mask API keys in URLs for display (kept for backwards compatibility)."""
+    return mask_rpc_url(url)
 
 
 # ── Interactive loop ─────────────────────────────────────────────────────────

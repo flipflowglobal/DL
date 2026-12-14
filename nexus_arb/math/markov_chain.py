@@ -3,7 +3,8 @@
 """
 nexus_arb.math.markov_chain — Discrete-time Markov chain analysis.
 
-Stationary distribution π satisfies π P = π  (power iteration).
+Stationary distribution π satisfies π P = π, Σπ = 1 (direct linear solve —
+power iteration does not converge for periodic chains).
 Mixing time: smallest t s.t. max_i d_TV(P^t(i,·), π) < ε.
 Expected return time to state i: E[T_i] = 1/π_i.
 """
@@ -37,23 +38,32 @@ class MarkovChain:
         P = np.asarray(transition_matrix, dtype=float)
         if P.ndim != 2 or P.shape[0] != P.shape[1]:
             raise ValueError("Transition matrix must be square")
+        if not np.all(np.isfinite(P)) or np.any(P < 0):
+            raise ValueError("Transition probabilities must be finite and non-negative")
         row_sums = P.sum(axis=1, keepdims=True)
-        self.P = P / np.where(row_sums > 0, row_sums, 1.0)
+        if np.any(row_sums <= 0):
+            raise ValueError("Every row of the transition matrix needs positive mass")
+        self.P = P / row_sums
         self.n = self.P.shape[0]
         self.state_names = state_names or [str(i) for i in range(self.n)]
         self._stationary: Optional[np.ndarray] = None
 
     def stationary_distribution(self, tol: float = 1e-10, max_iter: int = 10_000) -> np.ndarray:
-        """Power-iteration solve for π P = π."""
+        """
+        Solve π(P − I) = 0 with Σπ = 1 by least squares (exact for an
+        irreducible chain, periodic or not).  ``tol``/``max_iter`` are kept
+        for API compatibility.
+        """
         if self._stationary is not None:
             return self._stationary
-        pi = np.ones(self.n) / self.n
-        for _ in range(max_iter):
-            pi_new = pi @ self.P
-            if np.max(np.abs(pi_new - pi)) < tol:
-                break
-            pi = pi_new
-        self._stationary = pi_new / pi_new.sum()
+        n = self.n
+        A = np.vstack([(self.P - np.eye(n)).T, np.ones((1, n))])
+        b = np.zeros(n + 1)
+        b[-1] = 1.0
+        pi, *_ = np.linalg.lstsq(A, b, rcond=None)
+        pi = np.clip(pi, 0.0, None)
+        pi /= pi.sum()
+        self._stationary = pi
         return self._stationary
 
     def step(self, state: int, rng: Optional[np.random.Generator] = None) -> int:
@@ -104,6 +114,28 @@ class MarkovChain:
         return 1.0 / pi[state] if pi[state] > 0 else float("inf")
 
     def is_ergodic(self) -> bool:
-        """Check if chain is irreducible and aperiodic (all states communicate)."""
-        reachable = np.linalg.matrix_power(self.P + np.eye(self.n), self.n)
-        return bool(np.all(reachable > 0))
+        """
+        Irreducible AND aperiodic ⇔ P is primitive ⇔ P^k > 0 entrywise for
+        k = (n−1)² + 1 (Wielandt bound).  Computed on the boolean support
+        so tiny probabilities cannot underflow to a false negative.
+        """
+        n = self.n
+        A = (self.P > 0).astype(np.int64)
+        k = (n - 1) ** 2 + 1
+        R = np.eye(n, dtype=np.int64)
+        base = A
+        while k:
+            if k & 1:
+                R = ((R @ base) > 0).astype(np.int64)
+            base = ((base @ base) > 0).astype(np.int64)
+            k >>= 1
+        return bool(np.all(R > 0))
+
+    def is_irreducible(self) -> bool:
+        """All states communicate: (I + P)^(n−1) > 0 on the support."""
+        n = self.n
+        A = ((self.P > 0) | np.eye(n, dtype=bool)).astype(np.int64)
+        R = np.eye(n, dtype=np.int64)
+        for _ in range(max(n - 1, 1)):
+            R = ((R @ A) > 0).astype(np.int64)
+        return bool(np.all(R > 0))

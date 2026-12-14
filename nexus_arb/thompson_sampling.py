@@ -62,18 +62,37 @@ class HierarchicalThompsonSampler:
         arm_names = arms if arms is not None else self.DEXES
         self._arms: Dict[str, ArmStats] = {a: ArmStats() for a in arm_names}
         self._meta: Dict[str, ArmStats] = {c: ArmStats() for c in self.CHAINS}
-        self._reward_mean = 0.0
-        self._reward_var = 1.0
+        # Separate running reward statistics per level: DEX-arm rewards and
+        # chain rewards live on different scales and must not share one
+        # normaliser (mixing them would distort both posteriors).
+        self._norm: Dict[str, List[float]] = {"arm": [0.0, 1.0], "chain": [0.0, 1.0]}
         self._ewm_alpha = 0.05
         logger.info("HierarchicalThompsonSampler: %d arms, %d chains", len(self._arms), len(self._meta))
 
-    def _normalize_reward(self, r: float) -> float:
-        self._reward_mean = (1 - self._ewm_alpha) * self._reward_mean + self._ewm_alpha * r
-        var_update = (r - self._reward_mean) ** 2
-        self._reward_var = (1 - self._ewm_alpha) * self._reward_var + self._ewm_alpha * var_update
-        std = math.sqrt(max(self._reward_var, 1e-9))
-        z = (r - self._reward_mean) / std
+    def _normalize_reward(self, r: float, level: str = "arm") -> float:
+        """
+        Map a raw reward to [0, 1] via an EWM z-score (±3σ → [0, 1]).  The
+        z-score is computed against the statistics *before* this observation
+        so a reward is not compared with a mean that already contains it.
+        """
+        stats = self._norm[level]
+        mean, var = stats
+        std = math.sqrt(max(var, 1e-9))
+        z = (r - mean) / std
+        a = self._ewm_alpha
+        new_mean = (1 - a) * mean + a * r
+        stats[1] = (1 - a) * var + a * (r - mean) * (r - new_mean)
+        stats[0] = new_mean
         return float(np.clip((z + 3.0) / 6.0, 0.0, 1.0))
+
+    # Backwards-compatible read-only views of the arm-level normaliser.
+    @property
+    def _reward_mean(self) -> float:
+        return self._norm["arm"][0]
+
+    @property
+    def _reward_var(self) -> float:
+        return self._norm["arm"][1]
 
     def decay(self) -> None:
         self._epoch += 1
@@ -124,7 +143,7 @@ class HierarchicalThompsonSampler:
     def update_chain(self, chain: str, reward: float) -> None:
         if chain not in self._meta:
             self._meta[chain] = ArmStats()
-        r_norm = self._normalize_reward(float(reward))
+        r_norm = self._normalize_reward(float(reward), level="chain")
         meta = self._meta[chain]
         meta.alpha += r_norm
         meta.beta += (1.0 - r_norm)

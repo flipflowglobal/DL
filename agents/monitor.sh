@@ -1,8 +1,7 @@
-#!/bin/bash
-# Background daemon for agents
-cd "/home/userland/D.L/agents"
-mkdir -p logs
-nohup python3 scripts/chain_monitor.py data/agents.db --daemon --interval 60 > logs/monitor.log 2>&1 &
-PID=$!
-echo "${BOLD}✓\033[0m Monitor daemon started (PID: $PID)"
-echo "View logs: tail -f logs/monitor.log"
+#!/usr/bin/env bash
+# Start the repo-wide chain monitor daemon (logs under <repo>/logs).
+# The revenue/RPC tooling is repository-wide, so the per-package script
+# delegates to revenue_system/monitor.sh at the repository root.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec bash "$ROOT/revenue_system/monitor.sh" "$@"

@@ -38,6 +38,7 @@ BACKOFF_BASE = 2.0     # seconds — doubles each restart
 MAX_RESTARTS = 5
 HEALTH_TIMEOUT = 0.5   # HTTP timeout for /health ping
 LATENCY_WARN_MS = 200  # warn if health check takes longer
+STABLE_RESET_S = 60.0  # healthy this long after a (re)start → restart budget resets
 
 
 class ProcessAgent(WatchdogAgent):
@@ -84,9 +85,20 @@ class ProcessAgent(WatchdogAgent):
                 EventType.PROCESS_OK,
                 EventSeverity.INFO,
                 f"Binary unavailable (not compiled) — skipping checks for {self.name}",
+                details={"available": False},
             )
 
         alive = self._is_alive()
+
+        if not alive and await self._external_healthy():
+            # Running, but launched by someone else (e.g. the Supervisor):
+            # spawning a second copy would only collide on the port.
+            return self._make_event(
+                EventType.PROCESS_OK,
+                EventSeverity.INFO,
+                f"{self.name} healthy (externally managed process)",
+                details={"managed": False},
+            )
 
         if not alive:
             return self._make_event(
@@ -118,6 +130,9 @@ class ProcessAgent(WatchdogAgent):
                     details={"latency_ms": round(latency_ms, 1)},
                 )
 
+            if self._restarts and time.monotonic() - self._last_start >= STABLE_RESET_S:
+                self.log.info("%s stable — resetting restart budget", self.name)
+                self._restarts = 0
             return self._make_event(
                 EventType.PROCESS_OK,
                 EventSeverity.INFO,
@@ -152,16 +167,9 @@ class ProcessAgent(WatchdogAgent):
             self.log.info("%s back-off: waiting %.1fs before restart", self.name, wait)
             await asyncio.sleep(wait)
 
-        # Terminate existing process if alive
+        # Terminate existing process if alive (blocking wait off the loop)
         if self._is_alive() and self._proc:
-            try:
-                self._proc.send_signal(signal.SIGTERM)
-                try:
-                    self._proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self._proc.kill()
-            except Exception:
-                pass
+            await asyncio.to_thread(self._terminate, self._proc)
 
         # Launch fresh process
         try:
@@ -169,7 +177,8 @@ class ProcessAgent(WatchdogAgent):
                 [str(self.binary)],
                 env=self.proc_env,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                # Inherit stderr: an un-drained PIPE fills and blocks the child.
+                stderr=None,
             )
             self._last_start = time.monotonic()
             self._restarts  += 1
@@ -184,6 +193,25 @@ class ProcessAgent(WatchdogAgent):
             self.log.error("Restart of %s failed: %s", self.name, exc)
             return False
 
+    async def _external_healthy(self) -> bool:
+        try:
+            resp = await self._http.get(self.health_url)
+            return resp.status_code == 200
+        except Exception:
+            return False
+
+    @staticmethod
+    def _terminate(proc: subprocess.Popen) -> None:
+        try:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        except Exception:
+            pass
+
     def _is_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
@@ -196,7 +224,8 @@ class ProcessAgent(WatchdogAgent):
                 [str(self.binary)],
                 env=self.proc_env,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                # Inherit stderr: an un-drained PIPE fills and blocks the child.
+                stderr=None,
             )
             self._last_start = time.monotonic()
             self.log.info("%s launched (pid=%d)", self.name, self._proc.pid)

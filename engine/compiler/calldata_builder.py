@@ -30,7 +30,8 @@ builder = FlashLoanArbitrageCalldata(
     abi=REGISTRY["FlashLoanArbitrage"].abi,
     w3=w3,
 )
-calldata = builder.build(
+tx = builder.build(
+    sender=OWNER_ADDRESS,
     amount_wei=int(1e18),
     direction=0,          # 0 = buy_uni_sell_sushi
     amount_out_min=0,
@@ -52,6 +53,7 @@ builder = NexusFlashCalldataBuilder(
     w3=w3,
 )
 tx = builder.build(
+    sender=OWNER_ADDRESS,
     asset=WETH,
     amount_wei=int(10e18),
     steps=steps,
@@ -146,6 +148,30 @@ def encode_steps(steps: list[SwapStep]) -> bytes:
     return encode([f"{STEP_TYPE}[]"], [tuples])
 
 
+MAX_STEPS = 8   # NexusFlashReceiver: require(steps.length <= 8)
+
+
+def validate_route(asset: str, steps: list[SwapStep]) -> None:
+    """
+    Off-chain mirror of NexusFlashReceiver's route checks, so a malformed
+    route is rejected before any gas is spent on estimate/broadcast:
+    1..8 steps, first tokenIn == asset, last tokenOut == asset, and each
+    step's tokenIn equals the previous step's tokenOut.
+    """
+    if not steps:
+        raise ValueError("route must contain at least one SwapStep")
+    if len(steps) > MAX_STEPS:
+        raise ValueError(f"route has {len(steps)} steps > contract maximum {MAX_STEPS}")
+    a = Web3.to_checksum_address(asset)
+    if Web3.to_checksum_address(steps[0].token_in) != a:
+        raise ValueError("route must start with the borrowed asset")
+    if Web3.to_checksum_address(steps[-1].token_out) != a:
+        raise ValueError("route must end with the borrowed asset")
+    for i in range(1, len(steps)):
+        if Web3.to_checksum_address(steps[i].token_in) != Web3.to_checksum_address(steps[i - 1].token_out):
+            raise ValueError(f"broken route at step {i}: tokenIn != previous tokenOut")
+
+
 # ── FlashLoanArbitrage calldata builder ───────────────────────────────────────
 
 class FlashLoanArbitrageCalldata:
@@ -228,12 +254,14 @@ class FlashLoanArbitrageCalldata:
         deadline: int | None = None,
     ) -> bytes:
         """Return raw calldata bytes (useful for inspection / testing)."""
+        if direction not in (self.BUY_UNI_SELL_SUSHI, self.BUY_SUSHI_SELL_UNI):
+            raise ValueError(f"direction must be 0 or 1, got {direction}")
         if deadline is None:
             deadline = int(time.time()) + 120
-        return self.contract.encode_abi(
+        return Web3.to_bytes(hexstr=self.contract.encode_abi(
             "initiate",
             args=[amount_wei, direction, amount_out_min, deadline],
-        )
+        ))
 
 
 # ── NexusFlashReceiver calldata builder ───────────────────────────────────────
@@ -279,6 +307,7 @@ class NexusFlashCalldataBuilder:
         min_profit_wei : minimum net profit (reverts if not met)
         gas_buffer     : multiply estimatedGas by this factor
         """
+        validate_route(asset, steps)
         steps_encoded = encode_steps(steps)
 
         fn = self.contract.functions.initiate(
@@ -310,8 +339,9 @@ class NexusFlashCalldataBuilder:
         min_profit_wei: int = 0,
     ) -> bytes:
         """Return raw calldata bytes (useful for inspection / testing)."""
+        validate_route(asset, steps)
         steps_encoded = encode_steps(steps)
-        return self.contract.encode_abi(
+        return Web3.to_bytes(hexstr=self.contract.encode_abi(
             "initiate",
             args=[
                 Web3.to_checksum_address(asset),
@@ -319,7 +349,7 @@ class NexusFlashCalldataBuilder:
                 steps_encoded,
                 min_profit_wei,
             ],
-        )
+        ))
 
     def estimate_gas(
         self,
@@ -330,6 +360,7 @@ class NexusFlashCalldataBuilder:
         min_profit_wei: int = 0,
     ) -> int:
         """Return the on-chain gas estimate for initiate()."""
+        validate_route(asset, steps)
         steps_encoded = encode_steps(steps)
         return self.contract.functions.initiate(
             Web3.to_checksum_address(asset),

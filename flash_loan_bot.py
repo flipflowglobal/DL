@@ -31,7 +31,7 @@ from scripts.chain_helpers import (
     require_contract,
     simulate_and_send,
 )
-from aave_flashloan import resolve_pool_and_asset
+from aave_flashloan import parse_amount_wei, resolve_pool_and_asset
 
 AAVE_POOL_ABI = [
     {
@@ -116,7 +116,7 @@ def execute_flash_loan(
     require_contract(w3, pool.address, "Aave Pool")
     require_contract(w3, receiver, "Flash receiver")
 
-    print(f"Flash loan         : {Web3.from_wei(amount_wei, 'ether')} of {token_address}")
+    print(f"Flash loan         : {int(amount_wei)} base units of {token_address}")
     print(f"Receiver contract  : {receiver}")
     if profit_wallet:
         print(f"Profit wallet      : {profit_wallet}")
@@ -147,7 +147,7 @@ def execute_flash_loan(
 
 def main() -> int:
     ctx = _context()
-    amount = ctx["Web3"].to_wei(float(os.getenv("FLASH_LOAN_AMOUNT_ETH", "0.01")), "ether")
+    amount = parse_amount_wei(os.getenv("FLASH_LOAN_AMOUNT_ETH", "0.01"))
     execute_flash_loan(amount, ctx["weth"], os.getenv("PROFIT_WALLET") or ctx["account"].address)
     return 0
 

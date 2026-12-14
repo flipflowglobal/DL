@@ -19,7 +19,7 @@ source venv/bin/activate
 
 echo "[2] Starting FastAPI server in background..."
 
-nohup uvicorn main:app --host 0.0.0.0 --port 8010 > aureon.log 2>&1 &
+nohup uvicorn main:app --host "${API_HOST:-127.0.0.1}" --port 8010 > aureon.log 2>&1 &
 SERVER_PID=$!
 
 # ── Cleanup trap: kill server on script exit ──────────────────────────────────

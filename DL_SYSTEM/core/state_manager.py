@@ -117,7 +117,7 @@ class StateManager:
                 logger.error("update_task(%s) skipped: %s", task_id, exc)
                 return False
             for task in data.get("tasks", []):
-                if task.get("id") == task_id:
+                if isinstance(task, dict) and task.get("id") == task_id:
                     task["last_result"] = result
                     self._write(data)
                     return True

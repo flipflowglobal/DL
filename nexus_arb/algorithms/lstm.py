@@ -177,25 +177,41 @@ class LSTMPredictor:
 
     def update(self, price: float) -> Optional[float]:
         """
-        Online update: buffer price, train when seq_len+1 available.
-        Returns next-step prediction or None.
+        Online update: buffer price, take one BPTT step on the latest
+        (seq_len → seq_len) window once seq_len+1 prices are available, and
+        return the next-step price prediction (None while warming up).
+
+        Training and inference use the same representation: a window of
+        ``seq_len`` prices normalised by its first price, run from a zero
+        state; the prediction for the step after the window is the model
+        output at the window's last element, de-normalised by that same
+        first price.
         """
+        price = float(price)
+        if not math.isfinite(price) or price <= 0:
+            raise ValueError(f"LSTMPredictor.update: invalid price {price!r}")
         self._price_buf.append(price)
+        if len(self._price_buf) > self.seq_len + 1:
+            del self._price_buf[: len(self._price_buf) - (self.seq_len + 1)]
         if len(self._price_buf) < self.seq_len + 1:
             return None
-        window = np.array(self._price_buf[-(self.seq_len + 1):])
-        X = window[:-1].reshape(-1, 1) / (window[0] + 1e-12)
-        y = window[1:]  / (window[0] + 1e-12)
+        window = np.array(self._price_buf, dtype=float)
+        scale = window[0]
+        X = window[:-1].reshape(-1, 1) / scale
+        y = window[1:] / scale
         self.train_step(X, y)
-        preds, _, _, _ = self.forward_sequence(X[-1:])
-        return float(preds[0]) * (window[-1] + 1e-12)
+        return self.predict_next(self._price_buf[1:])
 
     def predict_next(self, prices: List[float]) -> float:
-        """Predict next price from recent history."""
+        """Predict the next price from the most recent ``seq_len`` prices."""
+        if not prices:
+            raise ValueError("predict_next requires at least one price")
         p = np.array(prices[-self.seq_len:], dtype=float)
         if len(p) < 2:
-            return float(prices[-1]) if prices else 0.0
-        scale = p[0] + 1e-12
+            return float(p[-1])          # naive (random-walk) forecast for a single point
+        scale = p[0]
+        if scale <= 0:
+            raise ValueError("prices must be positive")
         X = (p / scale).reshape(-1, 1)
         preds, _, _, _ = self.forward_sequence(X)
         return float(preds[-1]) * scale

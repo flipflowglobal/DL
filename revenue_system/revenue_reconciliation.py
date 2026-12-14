@@ -333,7 +333,8 @@ async def reconcile(
     balances: List[AssetBalance] = []
     for chain, assets in on_chain.items():
         for asset, oc_bal in assets.items():
-            db_bal = _get_db_net_withdrawals(base_dir, wallet, chain, asset)
+            # sqlite I/O is blocking — keep it off the event loop
+            db_bal = await asyncio.to_thread(_get_db_net_withdrawals, base_dir, wallet, chain, asset)
             status, disc = classify(oc_bal, db_bal)
             balances.append(AssetBalance(
                 chain=chain, wallet=wallet, asset=asset,
@@ -366,22 +367,7 @@ async def reconcile(
         _write_reports(report, report_dir, output_format)
 
     # Persist to DB
-    try:
-        from revenue_system.revenue_recording import find_database
-        import sqlite3
-        from contextlib import closing
-        db = find_database(base_dir)
-        with closing(sqlite3.connect(db)) as conn:
-            for b in balances:
-                conn.execute(
-                    """INSERT INTO reconciliation_log
-                       (chain, wallet_address, asset, on_chain_balance, db_balance, status, notes)
-                       VALUES (?,?,?,?,?,?,?)""",
-                    (b.chain, b.wallet, b.asset, b.on_chain, b.in_database, b.status, b.note),
-                )
-            conn.commit()
-    except Exception as exc:
-        log.warning("Could not persist reconciliation to DB: %s", exc)
+    await asyncio.to_thread(_persist_report, base_dir, balances)
 
     log.info(
         "Reconciliation complete | %d ok | %d discrepancy | %d stuck | %d error",
@@ -389,6 +375,26 @@ async def reconcile(
         report.discrepancy_count, report.stuck_count, report.error_count,
     )
     return report
+
+
+def _persist_report(base_dir: str, balances: List[AssetBalance]) -> None:
+    """Append every reconciled balance to reconciliation_log (failures logged)."""
+    try:
+        from revenue_system.revenue_recording import find_database
+        import sqlite3
+        from contextlib import closing
+        db = find_database(base_dir)
+        with closing(sqlite3.connect(db, timeout=10)) as conn:
+            conn.executemany(
+                """INSERT INTO reconciliation_log
+                   (chain, wallet_address, asset, on_chain_balance, db_balance, status, notes)
+                   VALUES (?,?,?,?,?,?,?)""",
+                [(b.chain, b.wallet, b.asset, b.on_chain, b.in_database, b.status, b.note)
+                 for b in balances],
+            )
+            conn.commit()
+    except Exception as exc:
+        log.warning("Could not persist reconciliation to DB: %s", exc)
 
 
 def _write_reports(
@@ -460,8 +466,11 @@ async def _main(args) -> None:
 
 if __name__ == "__main__":
     import argparse
-    from dotenv import load_dotenv
-    load_dotenv()
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:  # python-dotenv is optional; env vars still apply
+        pass
 
     p = argparse.ArgumentParser(description="AUREON on-chain reconciliation")
     p.add_argument("--wallet",     help="Wallet address (or set WALLET_ADDRESS)")

@@ -1,8 +1,8 @@
 """
 watchdog/agents/service_agent.py — HTTP service health watchdog.
 
-Monitors FastAPI services (main.py on :8000, aureon_server.py on :8010,
-aureon_onthedl.py on :8010) via their /health or / endpoints.
+Monitors FastAPI services (main:app on API_PORT, default 8010; aureon_server
+on AUREON_SERVER_PORT when it differs) via their /health or / endpoints.
 
 Self-healing:
   - Service down → restart via subprocess (uvicorn)
@@ -30,6 +30,7 @@ logger = logging.getLogger("watchdog.agent.service")
 _REPO_ROOT    = Path(__file__).parent.parent.parent
 LATENCY_WARN  = 500    # ms — warn if response takes longer
 HTTP_TIMEOUT  = 2.0    # seconds for health check
+STARTUP_TIMEOUT = 15.0 # seconds a relaunched service gets to answer /health
 
 
 class ServiceAgent(WatchdogAgent):
@@ -122,13 +123,9 @@ class ServiceAgent(WatchdogAgent):
         self._restarts += 1
         self.log.warning("Restarting %s (attempt #%d)", self.name, self._restarts)
 
-        # Kill existing process if still running
+        # Kill existing process if still running (blocking wait off the loop)
         if self._proc and self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
+            await asyncio.to_thread(self._terminate, self._proc)
 
         # Re-launch with uvicorn
         try:
@@ -143,21 +140,42 @@ class ServiceAgent(WatchdogAgent):
                 cmd,
                 cwd=str(_REPO_ROOT),
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                # Inherit stderr: an un-drained PIPE fills and blocks the server.
+                stderr=None,
                 env=os.environ.copy(),
             )
             self.log.warning("%s relaunched (pid=%d)", self.name, self._proc.pid)
-            # Wait for service to bind
-            await asyncio.sleep(2.0)
-            # Verify it's actually up now
-            try:
-                resp = await self._http.get(self.health_url)
-                return resp.status_code in (200, 204)
-            except Exception:
-                return False
+            # Wait (bounded) for the service to bind and answer /health.
+            deadline = time.monotonic() + STARTUP_TIMEOUT
+            while time.monotonic() < deadline:
+                await asyncio.sleep(1.0)
+                if self._proc.poll() is not None:
+                    self.log.error(
+                        "%s exited during startup (code=%s)", self.name, self._proc.returncode
+                    )
+                    return False
+                try:
+                    resp = await self._http.get(self.health_url)
+                    if resp.status_code in (200, 204):
+                        return True
+                except Exception:
+                    continue
+            return False
         except Exception as exc:
             self.log.error("Restart of %s failed: %s", self.name, exc)
             return False
+
+    @staticmethod
+    def _terminate(proc: subprocess.Popen) -> None:
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        except Exception:
+            pass
 
     async def close(self) -> None:
         await self.stop()

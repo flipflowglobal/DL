@@ -16,7 +16,8 @@ Double-DQN (van Hasselt 2016)
   Decouples action selection from value estimation → reduces overestimation.
 
 Training
-  Adam-style weight updates with gradient clipping at 10.
+  Adam weight updates on exact back-propagated gradients through both the
+  value and advantage streams and the shared encoder; dL/dQ clipped at ±10.
   Target network soft-update: θ_target ← τ·θ + (1-τ)·θ_target
 """
 from __future__ import annotations
@@ -111,6 +112,7 @@ class DeepQNetwork:
         self.epsilon_min = epsilon_min
         self.epsilon_decay = epsilon_decay
         rng = np.random.default_rng(seed)
+        self._rng = rng
 
         # Online network
         self._enc1  = _Linear(state_dim, 64, rng)
@@ -143,7 +145,7 @@ class DeepQNetwork:
 
     def select_action(self, state: np.ndarray, rng: Optional[np.random.Generator] = None) -> int:
         if rng is None:
-            rng = np.random.default_rng()
+            rng = self._rng
         if rng.random() < self.epsilon:
             return int(rng.integers(self.n_actions))
         s = np.atleast_2d(state).astype(float)
@@ -169,26 +171,34 @@ class DeepQNetwork:
         q_ns_sel = target_q_ns[np.arange(B), best_actions]
         targets  = rewards + self.gamma * q_ns_sel * (1 - dones)
 
-        # Forward online
-        q_pred_all = self._forward(s, target=False)
+        # Forward online, caching pre-activations for exact backprop
+        z1 = self._enc1.forward(s);   h1 = _relu(z1)
+        z2 = self._enc2.forward(h1);  h  = _relu(z2)
+        zv = self._val1.forward(h);   hv = _relu(zv)
+        V  = self._val2.forward(hv)
+        za = self._adv1.forward(h);   ha = _relu(za)
+        A  = self._adv2.forward(ha)
+        q_pred_all = V + (A - A.mean(axis=1, keepdims=True))
         q_pred = q_pred_all[np.arange(B), actions]
 
         td_err  = q_pred - targets
         loss    = float(np.mean(td_err**2))
-        grad_q  = 2 * td_err / B          # dL/dQ_pred
+        # dL/dQ_pred, element-wise clipped at ±10 (Huber-style robustness)
+        grad_q  = np.clip(2 * td_err / B, -10.0, 10.0)
 
-        # Approximate backward (straight-through, batch dim first)
-        grad = np.zeros((B, self.n_actions))
-        for i, a in enumerate(actions):
-            grad[i, a] = grad_q[i]
-        np.clip(grad, -10, 10, out=grad)
+        G = np.zeros((B, self.n_actions))
+        G[np.arange(B), actions] = grad_q
+        # Dueling head: Q_j = V + A_j − mean_k A_k
+        dV = G.sum(axis=1, keepdims=True)
+        dA = G - G.mean(axis=1, keepdims=True)
 
-        # Backprop through adv stream (simplified; val stream omitted for brevity)
-        h = _relu(self._enc2.forward(_relu(self._enc1.forward(s))))
-        adv1_pre = self._adv1.forward(h)
-        dA  = self._adv2.backward(grad)
-        dah = dA * _relu_grad(adv1_pre)
-        self._adv1.backward(dah)
+        d_ha = self._adv2.backward(dA)
+        d_h_adv = self._adv1.backward(d_ha * _relu_grad(za))
+        d_hv = self._val2.backward(dV)
+        d_h_val = self._val1.backward(d_hv * _relu_grad(zv))
+        d_h = d_h_adv + d_h_val
+        d_h1 = self._enc2.backward(d_h * _relu_grad(z2))
+        self._enc1.backward(d_h1 * _relu_grad(z1))
 
         for layer in (self._enc1, self._enc2, self._val1, self._val2, self._adv1, self._adv2):
             layer.step(self.lr)

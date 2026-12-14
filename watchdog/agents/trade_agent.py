@@ -15,7 +15,9 @@ Self-healing:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import time
 from typing import Optional
 
@@ -25,6 +27,32 @@ from watchdog.event_bus import EventBus, EventSeverity, EventType, WatchdogEvent
 logger = logging.getLogger("watchdog.agent.trade")
 
 STALE_THRESHOLD = 120   # seconds without a cycle update before STALE event
+
+
+def stale_threshold() -> float:
+    """
+    Seconds without a new cycle before the loop is stale: at least
+    STALE_THRESHOLD, and never less than three of the loop's own cycle
+    intervals plus a slow-cycle allowance (SCAN_INTERVAL may be > 120 s).
+    """
+    try:
+        interval = float(os.getenv("SCAN_INTERVAL", "30"))
+    except ValueError:
+        interval = 30.0
+    return max(float(STALE_THRESHOLD), 3.0 * interval + 30.0)
+
+
+def result_is_error(raw: Optional[str]) -> bool:
+    """True if a stored last_result (JSON, or a legacy str(dict)) is an error."""
+    if not raw:
+        return False
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data.get("status") == "error"
+    except (ValueError, TypeError):
+        pass
+    return "'status': 'error'" in raw or '"status": "error"' in raw
 LOOP_AGENT_ID   = "AUREON"
 
 
@@ -127,11 +155,12 @@ class TradeLoopAgent(WatchdogAgent):
         # ── Detect stale cycle ────────────────────────────────────────────────
         if is_running and cycle_count == self._last_cycle and self._last_cycle is not None:
             stale_for = time.monotonic() - self._last_cycle_time
-            if stale_for > STALE_THRESHOLD:
+            threshold = stale_threshold()
+            if stale_for > threshold:
                 return self._make_event(
                     EventType.TRADE_LOOP_STALE,
                     EventSeverity.CRITICAL,
-                    f"No cycle update in {stale_for:.0f}s (threshold {STALE_THRESHOLD}s)",
+                    f"No cycle update in {stale_for:.0f}s (threshold {threshold:.0f}s)",
                     details={"last_cycle": self._last_cycle, "stale_s": round(stale_for)},
                 )
 
@@ -144,8 +173,9 @@ class TradeLoopAgent(WatchdogAgent):
         error_detail = ""
         if self._memory_ref:
             try:
-                last_result = await self._memory_ref.retrieve(LOOP_AGENT_ID, "last_result")
-                if last_result and "'status': 'error'" in last_result:
+                mem_id = getattr(loop, "agent_id", None) or LOOP_AGENT_ID
+                last_result = await self._memory_ref.retrieve(mem_id, "last_result")
+                if result_is_error(last_result):
                     error_detail = f" (last_result contains error: {last_result[:80]})"
             except Exception:
                 pass
@@ -180,27 +210,25 @@ class TradeLoopAgent(WatchdogAgent):
 
         if event.event_type in (EventType.TRADE_LOOP_DEAD, EventType.TRADE_LOOP_STALE):
             loop = self._loop_ref
-            if loop.running:
-                # Force stop first
-                loop.running = False
-                await asyncio.sleep(0.5)
+            agent_id = getattr(loop, "agent_id", None) or LOOP_AGENT_ID
 
-            # Determine agent_id from memory
-            agent_id = LOOP_AGENT_ID
-            if self._memory_ref:
-                try:
-                    stored_id = await self._memory_ref.retrieve(LOOP_AGENT_ID, "status")
-                    if stored_id:
-                        pass   # we know LOOP_AGENT_ID is correct
-                except Exception:
-                    pass
-
-            loop.running = True
-            asyncio.create_task(loop.run(agent_id), name="trade-loop-healed")
+            if hasattr(loop, "restart"):
+                # AgentLoop.restart() cancels and awaits the old run() and
+                # bumps its generation, so two loops never trade at once.
+                task = await loop.restart(agent_id)
+            else:
+                if loop.running:
+                    loop.running = False
+                    await asyncio.sleep(0.5)
+                loop.running = True
+                task = asyncio.create_task(loop.run(agent_id), name="trade-loop-healed")
             self._expected_running = True
+            # Give the stale timer a fresh start for the new run.
+            self._last_cycle = None
+            self._last_cycle_time = time.monotonic()
             self.log.warning("Trading loop restarted by watchdog (agent_id=%s)", agent_id)
             await asyncio.sleep(2.0)
-            return loop.running
+            return bool(loop.running) and not task.done()
 
         return False
 

@@ -11,8 +11,12 @@ Kelly Criterion
 Risk Parity (inverse-vol)
   w_i = (1/σ_i) / Σ_j(1/σ_j)
 
-Full Risk Contribution (Maillard 2010)
-  Cyclical coordinate descent until RC_i = σ_P²/n for all i.
+Equal Risk Contribution (Maillard, Roncalli & Teïletche 2010)
+  Solved by cyclical coordinate descent on the convex program
+      min_y ½ yᵀΣy − (1/n) Σ ln y_i,   w = y / Σy
+  (Griveau-Billion, Richard & Roncalli 2013): each coordinate update is the
+  positive root of Σ_ii y_i² + (Σ_{j≠i} Σ_ij y_j) y_i − 1/n = 0.  At the
+  optimum y_i (Σy)_i = 1/n for all i, i.e. equal risk contributions.
 """
 from __future__ import annotations
 
@@ -50,6 +54,10 @@ class KellyCriterion:
         win_return  : profit per unit staked on win (b > 0)
         loss_return : fraction of stake lost on loss (default 1)
         """
+        if not 0.0 <= win_prob <= 1.0:
+            raise ValueError("win_prob must be in [0, 1]")
+        if loss_return <= 0:
+            raise ValueError("loss_return must be positive")
         if win_prob <= 0 or win_return <= 0:
             return 0.0
         q = 1.0 - win_prob
@@ -95,7 +103,8 @@ class RiskParity:
     def inverse_vol_weights(self, vols: Sequence[float]) -> np.ndarray:
         """Simple inverse-volatility weights."""
         v = np.asarray(vols, dtype=float)
-        v = np.where(v > 0, v, 1e-8)
+        if v.size == 0 or not np.all(np.isfinite(v)) or np.any(v <= 0):
+            raise ValueError("volatilities must be finite and strictly positive")
         w = 1.0 / v
         return w / w.sum()
 
@@ -109,23 +118,28 @@ class RiskParity:
         Equal risk-contribution weights via cyclical coordinate descent.
         Each asset i contributes RC_i = w_i·(Σw)_i = σ_P²/n.
         """
+        cov = np.asarray(cov, dtype=float)
         n = cov.shape[0]
-        w = np.ones(n) / n
+        if cov.shape != (n, n) or not np.allclose(cov, cov.T):
+            raise ValueError("cov must be a symmetric square matrix")
+        diag = np.diag(cov)
+        if np.any(diag <= 0):
+            raise ValueError("cov must have strictly positive variances")
+        b = 1.0 / n
+        y = 1.0 / np.sqrt(diag)              # inverse-vol start
+        y *= 1.0 / np.sqrt(n * float(y @ cov @ y))
         for _ in range(max_iter):
-            w_prev = w.copy()
+            y_prev = y.copy()
             for i in range(n):
-                Cw = cov @ w
-                port_var = float(w @ Cw)
-                RC_i = w[i] * Cw[i]
-                target_RC = port_var / n
-                w[i] *= target_RC / (RC_i + 1e-12)
-            w /= w.sum()
-            if np.max(np.abs(w - w_prev)) < tol:
+                off = float(cov[i] @ y) - cov[i, i] * y[i]
+                y[i] = (-off + np.sqrt(off * off + 4.0 * cov[i, i] * b)) / (2.0 * cov[i, i])
+            if np.max(np.abs(y - y_prev)) < tol * max(float(np.max(np.abs(y))), 1e-300):
                 break
-        return w
+        return y / y.sum()
 
     def scale_to_target_vol(self, weights: np.ndarray, cov: np.ndarray) -> np.ndarray:
         """Scale weights so portfolio volatility = target_vol."""
         port_var = float(weights @ cov @ weights)
-        port_vol = np.sqrt(max(port_var, 1e-12))
-        return weights * (self.target_vol / port_vol)
+        if port_var <= 0:
+            raise ValueError("portfolio variance is zero — cannot scale to a volatility target")
+        return weights * (self.target_vol / np.sqrt(port_var))

@@ -8,7 +8,10 @@ Algorithm (UCT — Upper Confidence Trees, Kocsis & Szepesvári 2006):
      UCB1: a* = argmax_a [ Q(s,a)/N(s,a) + C·√(ln N(s)/N(s,a)) ]
   2. Expansion:  add one child to the leaf
   3. Simulation: random rollout from child to depth limit
-  4. Backprop:   update Q(s,a) and N(s,a) along the path
+  4. Backprop:   update Q(s,a) and N(s,a) along the path with the
+                 discounted return  Q(s,a) ← r(s,a) + γ·G(s')  — the
+                 immediate reward of every tree edge is included, and
+                 terminal states are never rolled out past.
 
 Application to DeFi:
   State:  (price, inventory, gas_price, regime)
@@ -26,7 +29,8 @@ import random as _random
 
 
 class MCTSNode:
-    __slots__ = ("state", "parent", "action", "children", "n_visits", "total_value", "untried_actions")
+    __slots__ = ("state", "parent", "action", "children", "n_visits", "total_value",
+                 "untried_actions", "reward", "terminal")
 
     def __init__(
         self,
@@ -34,8 +38,12 @@ class MCTSNode:
         parent: Optional["MCTSNode"] = None,
         action: Optional[int] = None,
         actions: Optional[List[int]] = None,
+        reward: float = 0.0,
+        terminal: bool = False,
     ) -> None:
         self.state   = state
+        self.reward  = float(reward)      # immediate reward of the edge parent → self
+        self.terminal = bool(terminal)
         self.parent  = parent
         self.action  = action
         self.children: List["MCTSNode"] = []
@@ -58,17 +66,27 @@ class MCTSNode:
     def best_child(self, C: float) -> "MCTSNode":
         return max(self.children, key=lambda c: c.ucb1(C))
 
-    def expand(self, action: int, next_state, actions: List[int]) -> "MCTSNode":
-        child = MCTSNode(next_state, parent=self, action=action, actions=actions)
+    def expand(self, action: int, next_state, actions: List[int],
+               reward: float = 0.0, terminal: bool = False) -> "MCTSNode":
+        child = MCTSNode(next_state, parent=self, action=action, actions=actions,
+                         reward=reward, terminal=terminal)
         self.untried_actions.remove(action)
         self.children.append(child)
         return child
 
-    def backprop(self, value: float) -> None:
-        self.n_visits += 1
-        self.total_value += value
-        if self.parent:
-            self.parent.backprop(value)
+    def backprop(self, value: float, gamma: float = 1.0) -> None:
+        """
+        Propagate a return estimate ``value`` = G(self.state) to the root:
+        each node accumulates Q = r(edge) + γ·G(child state) (iterative).
+        """
+        node: Optional[MCTSNode] = self
+        g = float(value)
+        while node is not None:
+            q = node.reward + gamma * g if node.parent is not None else g
+            node.n_visits += 1
+            node.total_value += q
+            g = q
+            node = node.parent
 
 
 class MCTSPlanner:
@@ -105,7 +123,12 @@ class MCTSPlanner:
         self.max_depth     = max_depth
         self.C             = C
         self.gamma         = gamma
-        _random.seed(seed)
+        if not actions:
+            raise ValueError("actions must be non-empty")
+        if n_simulations < 1:
+            raise ValueError("n_simulations must be >= 1")
+        # Private RNG — never reseed the global `random` module.
+        self._rng = _random.Random(seed)
         self._action_values: Dict[int, float] = {a: 0.0 for a in actions}
 
     def search(self, root_state) -> int:
@@ -118,12 +141,10 @@ class MCTSPlanner:
             node = self._select(root)
             if not self._is_terminal(node):
                 node = self._expand(node)
-            value = self._rollout(node)
-            node.backprop(value)
+            value = 0.0 if node.terminal else self._rollout(node)
+            node.backprop(value, self.gamma)
 
         # Pick action with highest visit count (robust choice)
-        if not root.children:
-            return int(_random.choice(self.actions))
         best = max(root.children, key=lambda c: c.n_visits)
         self._action_values = {
             c.action: c.q_value for c in root.children if c.action is not None
@@ -136,15 +157,15 @@ class MCTSPlanner:
         return node
 
     def _is_terminal(self, node: MCTSNode) -> bool:
-        return len(node.untried_actions) == 0 and len(node.children) == 0
+        return node.terminal or (len(node.untried_actions) == 0 and len(node.children) == 0)
 
     def _expand(self, node: MCTSNode) -> MCTSNode:
         if not node.untried_actions:
             return node
-        action = int(_random.choice(node.untried_actions))
-        next_state, _, done = self.transition(node.state, action)
+        action = int(self._rng.choice(node.untried_actions))
+        next_state, reward, done = self.transition(node.state, action)
         child_actions = [] if done else list(self.actions)
-        return node.expand(action, next_state, child_actions)
+        return node.expand(action, next_state, child_actions, reward=reward, terminal=done)
 
     def _rollout(self, node: MCTSNode) -> float:
         if self.rollout_fn is not None:
@@ -153,7 +174,7 @@ class MCTSPlanner:
         total = 0.0
         discount = 1.0
         for _ in range(self.max_depth):
-            action = int(_random.choice(self.actions))
+            action = int(self._rng.choice(self.actions))
             state, reward, done = self.transition(state, action)
             total += discount * reward
             discount *= self.gamma

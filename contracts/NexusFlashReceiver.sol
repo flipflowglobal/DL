@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
 // Copyright (c) 2026 Darcel King. All rights reserved.
 // Proprietary — see LICENSE in repository root.
-pragma solidity ^0.8.20;
+pragma solidity >=0.8.20 <0.10.0;
 
 // ── ERC-20 (self-contained — no external package dependency) ──────────────────
 
@@ -93,6 +93,18 @@ interface IUniswapV2Router {
         address to,
         uint256 deadline
     ) external returns (uint256[] memory amounts);
+}
+
+/// Camelot V2 router (Arbitrum): only fee-on-transfer variants with a referrer.
+interface ICamelotRouter {
+    function swapExactTokensForTokensSupportingFeeOnTransferTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        address referrer,
+        uint256 deadline
+    ) external;
 }
 
 // ── Curve (stable / crypto pools) ────────────────────────────────────────────
@@ -283,6 +295,13 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
         SwapStep[] memory steps = abi.decode(stepsEncoded, (SwapStep[]));
         require(steps.length > 0, "NFR: empty steps");
         require(steps.length <= 8, "NFR: too many steps");
+        // The route must be a closed cycle in the borrowed asset, and each
+        // step must consume exactly what the previous step produced.
+        require(steps[0].tokenIn == asset, "NFR: route must start with asset");
+        require(steps[steps.length - 1].tokenOut == asset, "NFR: route must end with asset");
+        for (uint256 i = 1; i < steps.length; i++) {
+            require(steps[i].tokenIn == steps[i - 1].tokenOut, "NFR: broken route");
+        }
 
         uint256 profit = _runStepsAndRepay(asset, amount, premium, steps, minProfit);
 
@@ -309,7 +328,9 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
         }
 
         uint256 repay = amount + premium;
-        uint256 amountReturned = IERC20(asset).balanceOf(address(this)) - startingAssetBalance;
+        uint256 finalBalance = IERC20(asset).balanceOf(address(this));
+        require(finalBalance >= startingAssetBalance, "NFR: arb not profitable");
+        uint256 amountReturned = finalBalance - startingAssetBalance;
         require(amountReturned >= repay, "NFR: arb not profitable");
         profit = amountReturned - repay;
         require(profit >= minProfit, "NFR: profit below floor");
@@ -328,10 +349,17 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
             s.deadline == 0 || s.deadline >= block.timestamp + minDeadlineBuffer,
             "NFR: deadline too close"
         );
+        // Every router used here (Uniswap V3 SwapRouter, V2 routers, Balancer
+        // Vault) reverts on deadline < block.timestamp, so 0 means "this block".
+        if (s.deadline == 0) {
+            s.deadline = block.timestamp;
+        }
         if (s.dex == DEX_UNI_V3) {
             return _swapUniV3(s, amountIn);
-        } else if (s.dex == DEX_SUSHI_V2 || s.dex == DEX_CAMELOT) {
+        } else if (s.dex == DEX_SUSHI_V2) {
             return _swapV2Style(s, amountIn);
+        } else if (s.dex == DEX_CAMELOT) {
+            return _swapCamelot(s, amountIn);
         } else if (s.dex == DEX_CURVE) {
             return _swapCurve(s, amountIn);
         } else if (s.dex == DEX_BALANCER) {
@@ -372,10 +400,32 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
         amountOut = amounts[amounts.length - 1];
     }
 
-    function _callCurveExchange(SwapStep memory s, uint256 amountIn)
+    /// @dev Camelot's router (Arbitrum) only implements the
+    ///      fee-on-transfer-supporting swap variants, which take an extra
+    ///      `referrer` argument and return nothing — the plain
+    ///      swapExactTokensForTokens() of other V2 forks does not exist there.
+    ///      Output is measured as the tokenOut balance delta.
+    function _swapCamelot(SwapStep memory s, uint256 amountIn)
         internal returns (uint256 amountOut)
     {
-        (bool ok, bytes memory data) = s.router.call(
+        IERC20(s.tokenIn).forceApprove(s.router, amountIn);
+        address[] memory path = new address[](2);
+        path[0] = s.tokenIn;
+        path[1] = s.tokenOut;
+        uint256 before = IERC20(s.tokenOut).balanceOf(address(this));
+        ICamelotRouter(s.router).swapExactTokensForTokensSupportingFeeOnTransferTokens(
+            amountIn, s.amountOutMin, path, address(this), address(0), s.deadline
+        );
+        amountOut = IERC20(s.tokenOut).balanceOf(address(this)) - before;
+        require(amountOut >= s.amountOutMin, "NFR: camelot slippage");
+    }
+
+    /// @dev Tries the stable-pool signature exchange(int128,int128,...) first,
+    ///      then the crypto-pool signature exchange(uint256,uint256,...).
+    ///      Return data is deliberately ignored (see _swapCurve).
+    function _callCurveExchange(SwapStep memory s, uint256 amountIn) internal {
+        require(s.router.code.length > 0, "NFR: curve pool has no code");
+        (bool ok, ) = s.router.call(
             abi.encodeWithSignature(
                 "exchange(int128,int128,uint256,uint256)",
                 s.curveI,
@@ -385,12 +435,12 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
             )
         );
         if (ok) {
-            return abi.decode(data, (uint256));
+            return;
         }
 
         require(s.curveI >= 0 && s.curveJ >= 0, "NFR: negative curve index");
 
-        (ok, data) = s.router.call(
+        (ok, ) = s.router.call(
             abi.encodeWithSignature(
                 "exchange(uint256,uint256,uint256,uint256)",
                 uint256(uint128(s.curveI)),
@@ -400,14 +450,18 @@ contract NexusFlashReceiver is IFlashLoanSimpleReceiver {
             )
         );
         require(ok, "NFR: curve exchange failed");
-        return abi.decode(data, (uint256));
     }
 
     function _swapCurve(SwapStep memory s, uint256 amountIn)
         internal returns (uint256 amountOut)
     {
         IERC20(s.tokenIn).forceApprove(s.router, amountIn);
-        amountOut = _callCurveExchange(s, amountIn);
+        // Older Curve pools (e.g. 3pool) return nothing from exchange(), so
+        // the output is measured as the tokenOut balance delta, not decoded.
+        uint256 before = IERC20(s.tokenOut).balanceOf(address(this));
+        _callCurveExchange(s, amountIn);
+        amountOut = IERC20(s.tokenOut).balanceOf(address(this)) - before;
+        require(amountOut >= s.amountOutMin, "NFR: curve slippage");
     }
 
     function _swapBalancer(SwapStep memory s, uint256 amountIn)

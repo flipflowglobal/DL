@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Proprietary
 // Copyright (c) 2026 Darcel King. All rights reserved.
 // Proprietary — see LICENSE in repository root.
-pragma solidity ^0.8.20;
+pragma solidity >=0.8.20 <0.10.0;
 
 // ── ERC-20 (self-contained — no external package dependency) ──────────────────
 
@@ -246,11 +246,15 @@ contract LiquidationExecutor is IFlashLoanSimpleReceiver {
         (address collateralAsset, address borrower, uint24 swapFeeTier, uint256 minProfit) =
             abi.decode(params, (address, address, uint24, uint256));
 
+        // Balance of debtAsset this contract held before the flash loan arrived
+        // (e.g. un-withdrawn profit from earlier runs). Profit is measured
+        // relative to it so old balances can never mask a losing liquidation.
+        uint256 preexisting = IERC20(asset).balanceOf(address(this)) - amount;
         uint256 repayAmount = amount + premium;
         uint256 collateralSeized = _liquidateAndSwap(
             asset, amount, collateralAsset, borrower, swapFeeTier, repayAmount
         );
-        uint256 profit = _checkProfitAndRepay(asset, repayAmount, minProfit);
+        uint256 profit = _checkProfitAndRepay(asset, repayAmount, minProfit, preexisting);
 
         emit LiquidationExecuted(borrower, collateralAsset, asset, amount, collateralSeized, profit);
     }
@@ -265,33 +269,67 @@ contract LiquidationExecutor is IFlashLoanSimpleReceiver {
         uint24 swapFeeTier,
         uint256 repayAmount
     ) private returns (uint256 collateralSeized) {
+        collateralSeized = _liquidate(debtAsset, debtToCover, collateralAsset, borrower);
+        // Swap seized collateral back to debtAsset to repay the flash loan
+        if (collateralAsset != debtAsset) {
+            _swapCollateral(collateralAsset, debtAsset, swapFeeTier, collateralSeized, repayAmount);
+        }
+    }
+
+    /// @dev Runs liquidationCall and returns the collateral received. Only the
+    ///      balance *delta* counts as seized: pre-existing collateral (stuck
+    ///      tokens, earlier profit) is never swapped or counted.
+    function _liquidate(
+        address debtAsset,
+        uint256 debtToCover,
+        address collateralAsset,
+        address borrower
+    ) private returns (uint256 collateralSeized) {
         // Approve Aave pool to pull debtAsset for liquidationCall
         IERC20(debtAsset).forceApprove(aavePool, debtToCover);
 
-        // Execute liquidation — receive underlying collateral (not aToken)
+        uint256 collateralBefore = IERC20(collateralAsset).balanceOf(address(this));
+        // receiveAToken = false: receive the underlying collateral
         IAavePool(aavePool).liquidationCall(collateralAsset, debtAsset, borrower, debtToCover, false);
+        uint256 collateralAfter = IERC20(collateralAsset).balanceOf(address(this));
 
-        collateralSeized = IERC20(collateralAsset).balanceOf(address(this));
-        require(collateralSeized > 0, "LE: nothing seized");
-
-        // Swap seized collateral back to debtAsset to repay the flash loan
-        if (collateralAsset != debtAsset) {
-            IERC20(collateralAsset).forceApprove(swapRouter, collateralSeized);
-            IUniswapV3Router.ExactInputSingleParams memory swapParams =
-                IUniswapV3Router.ExactInputSingleParams({
-                    tokenIn:           collateralAsset,
-                    tokenOut:          debtAsset,
-                    fee:               swapFeeTier,
-                    recipient:         address(this),
-                    deadline:          block.timestamp,
-                    amountIn:          collateralSeized,
-                    // Must yield at least enough to cover repayment; the swap
-                    // itself reverts (no funds lost) if this floor is unreachable.
-                    amountOutMinimum:  repayAmount,
-                    sqrtPriceLimitX96: 0
-                });
-            IUniswapV3Router(swapRouter).exactInputSingle(swapParams);
+        if (collateralAsset == debtAsset) {
+            // Same-asset liquidation: Aave pulled up to debtToCover and paid
+            // collateral in the same token, so only the net change is
+            // observable; this is an upper bound (exact when the full
+            // debtToCover was consumed). The profit check in
+            // _checkProfitAndRepay is exact regardless.
+            collateralSeized = collateralAfter + debtToCover > collateralBefore
+                ? collateralAfter + debtToCover - collateralBefore
+                : 0;
+        } else {
+            collateralSeized = collateralAfter - collateralBefore;
         }
+        require(collateralSeized > 0, "LE: nothing seized");
+    }
+
+    function _swapCollateral(
+        address collateralAsset,
+        address debtAsset,
+        uint24 swapFeeTier,
+        uint256 amountIn,
+        uint256 repayAmount
+    ) private {
+        IERC20(collateralAsset).forceApprove(swapRouter, amountIn);
+        IUniswapV3Router.ExactInputSingleParams memory swapParams =
+            IUniswapV3Router.ExactInputSingleParams({
+                tokenIn:           collateralAsset,
+                tokenOut:          debtAsset,
+                fee:               swapFeeTier,
+                recipient:         address(this),
+                deadline:          block.timestamp,
+                amountIn:          amountIn,
+                // Must yield at least enough to cover repayment; the swap
+                // itself reverts (no funds lost) if this floor is unreachable.
+                amountOutMinimum:  repayAmount,
+                sqrtPriceLimitX96: 0
+            });
+        IUniswapV3Router(swapRouter).exactInputSingle(swapParams);
     }
 
     /// @dev Split out of executeOperation() to keep each function's local
@@ -299,11 +337,12 @@ contract LiquidationExecutor is IFlashLoanSimpleReceiver {
     function _checkProfitAndRepay(
         address asset,
         uint256 repayAmount,
-        uint256 minProfit
+        uint256 minProfit,
+        uint256 preexisting
     ) private returns (uint256 profit) {
         uint256 finalAssetBalance = IERC20(asset).balanceOf(address(this));
-        require(finalAssetBalance >= repayAmount, "LE: cannot repay flash loan");
-        profit = finalAssetBalance - repayAmount;
+        require(finalAssetBalance >= preexisting + repayAmount, "LE: cannot repay flash loan");
+        profit = finalAssetBalance - preexisting - repayAmount;
         require(profit >= minProfit, "LE: profit below floor");
 
         // Aave pulls repayAmount from this contract; remaining profit stays here.

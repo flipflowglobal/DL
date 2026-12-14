@@ -74,7 +74,11 @@ try:
         DEX_BALANCER,
         DEX_CAMELOT_V3,
     )
-except (ImportError, ModuleNotFoundError):
+except ModuleNotFoundError as _exc:
+    # Only a missing optional web3 / eth_abi install is tolerated; any other
+    # import failure inside flash_loan_executor is a bug and must surface.
+    if (_exc.name or "").split(".")[0] not in ("web3", "eth_abi", "eth_utils", "eth_typing"):
+        raise
     FlashLoanExecutor = None
     SwapStep          = None
     DEX_UNISWAP_V3    = None

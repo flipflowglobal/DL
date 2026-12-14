@@ -8,6 +8,7 @@ chain health events into the local SQLite3 revenue database.
 Functions
 ---------
 record_flash_arbitrage(base_dir, data)   Record a flash-loan trade
+update_trade_status(base_dir, tx, st)    Confirm / revert a recorded trade
 record_withdrawal(base_dir, data)        Record a withdrawal
 record_chain_health(base_dir, data)      Record an RPC health sample
 record_rpc_diagnostic(base_dir, data)    Record an individual RPC call
@@ -199,6 +200,42 @@ def record_flash_arbitrage(
     except Exception as exc:
         log.error("record_flash_arbitrage failed: %s", exc)
         return None
+
+
+def update_trade_status(
+    base_dir: Union[str, Path],
+    tx_hash: str,
+    status: str,
+    block_number: Optional[int] = None,
+) -> bool:
+    """
+    Move a recorded trade (identified by its on-chain *tx_hash*) to *status*,
+    e.g. ``pending`` -> ``success`` once the receipt is mined with status 1,
+    or ``success`` -> ``reverted`` after a reorg. The revenue_summary table is
+    kept consistent by database triggers.
+
+    Returns True if a row was updated, False if no trade has that tx_hash,
+    the status is invalid, or the database write failed.
+    """
+    try:
+        if status not in TRADE_STATUSES:
+            raise ValueError(f"invalid trade status {status!r}; expected one of {sorted(TRADE_STATUSES)}")
+        if not tx_hash:
+            raise ValueError("tx_hash is required")
+        with _connect(base_dir) as conn:
+            cur = conn.execute(
+                "UPDATE flash_trades SET status = ?, "
+                "block_number = COALESCE(?, block_number) WHERE tx_hash = ?",
+                (status, _opt_int(block_number), tx_hash),
+            )
+            if cur.rowcount == 0:
+                log.warning("update_trade_status: no trade with tx=%s", tx_hash)
+                return False
+            log.info("Trade tx=%s -> %s", str(tx_hash)[:18], status)
+            return True
+    except Exception as exc:
+        log.error("update_trade_status failed: %s", exc)
+        return False
 
 
 def record_withdrawal(
@@ -488,4 +525,69 @@ SELECT date(created_at) AS day, chain, project, COUNT(*) AS trades,
        SUM(gas_cost) AS gas_usd, SUM(net_profit) AS net_usd
 FROM flash_trades WHERE status = 'success'
 GROUP BY day, chain, project ORDER BY day DESC;
+CREATE VIEW IF NOT EXISTS v_chain_health_latest AS
+SELECT
+    chain,
+    rpc_url,
+    status,
+    latency_ms,
+    block_number,
+    checked_at
+FROM chain_health
+WHERE id = (
+    SELECT MAX(id) FROM chain_health ch2
+    WHERE ch2.chain = chain_health.chain
+)
+ORDER BY chain;
+
+CREATE TRIGGER IF NOT EXISTS trg_flash_trade_summary
+AFTER INSERT ON flash_trades
+WHEN NEW.status = 'success'
+BEGIN
+    INSERT INTO revenue_summary (period_date, chain, project,
+        trade_count, total_borrowed, total_fees, total_gross, total_gas, total_net)
+    VALUES (date(NEW.created_at), NEW.chain, NEW.project,
+        1, NEW.amount_borrowed, NEW.fee_paid, NEW.gross_profit, NEW.gas_cost,
+        NEW.gross_profit - NEW.fee_paid - NEW.gas_cost)
+    ON CONFLICT(period_date, chain, project) DO UPDATE SET
+        trade_count    = trade_count    + 1,
+        total_borrowed = total_borrowed + NEW.amount_borrowed,
+        total_fees     = total_fees     + NEW.fee_paid,
+        total_gross    = total_gross    + NEW.gross_profit,
+        total_gas      = total_gas      + NEW.gas_cost,
+        total_net      = total_net      + (NEW.gross_profit - NEW.fee_paid - NEW.gas_cost);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_flash_trade_summary_update
+AFTER UPDATE OF status ON flash_trades
+WHEN NEW.status = 'success' AND OLD.status != 'success'
+BEGIN
+    INSERT INTO revenue_summary (period_date, chain, project,
+        trade_count, total_borrowed, total_fees, total_gross, total_gas, total_net)
+    VALUES (date(NEW.created_at), NEW.chain, NEW.project,
+        1, NEW.amount_borrowed, NEW.fee_paid, NEW.gross_profit, NEW.gas_cost,
+        NEW.gross_profit - NEW.fee_paid - NEW.gas_cost)
+    ON CONFLICT(period_date, chain, project) DO UPDATE SET
+        trade_count    = trade_count    + 1,
+        total_borrowed = total_borrowed + NEW.amount_borrowed,
+        total_fees     = total_fees     + NEW.fee_paid,
+        total_gross    = total_gross    + NEW.gross_profit,
+        total_gas      = total_gas      + NEW.gas_cost,
+        total_net      = total_net      + (NEW.gross_profit - NEW.fee_paid - NEW.gas_cost);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_flash_trade_summary_revert
+AFTER UPDATE OF status ON flash_trades
+WHEN OLD.status = 'success' AND NEW.status != 'success'
+BEGIN
+    UPDATE revenue_summary SET
+        trade_count    = trade_count    - 1,
+        total_borrowed = total_borrowed - OLD.amount_borrowed,
+        total_fees     = total_fees     - OLD.fee_paid,
+        total_gross    = total_gross    - OLD.gross_profit,
+        total_gas      = total_gas      - OLD.gas_cost,
+        total_net      = total_net      - (OLD.gross_profit - OLD.fee_paid - OLD.gas_cost)
+    WHERE period_date = date(OLD.created_at)
+      AND chain = OLD.chain AND project = OLD.project;
+END;
 """

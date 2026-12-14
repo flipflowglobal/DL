@@ -146,7 +146,6 @@ class TransactionManager:
             raise ValueError("private_key is required")
 
         self._client    = client
-        self._w3        = client.w3
         self._chain_id  = chain_id or client.chain_id
         self._max_gas   = max_gas_limit
         self._timeout   = confirm_timeout
@@ -166,6 +165,13 @@ class TransactionManager:
         self._nonce: Optional[int] = None   # lazy init on first tx
 
     # ── public properties ─────────────────────────────────────────────────────
+
+    @property
+    def _w3(self) -> Web3:
+        # Always the client's CURRENT Web3: AlchemyClient replaces its Web3
+        # instance when it fails over to another RPC endpoint, so a copy
+        # captured at construction would keep using the dead endpoint.
+        return self._client.w3
 
     @property
     def address(self) -> str:
@@ -336,10 +342,15 @@ class TransactionManager:
         while time.monotonic() < deadline:
             try:
                 receipt = self._w3.eth.get_transaction_receipt(h)
-                if receipt is not None:
-                    return self._parse_receipt(h, receipt)
             except Exception as exc:
+                # web3 raises TransactionNotFound while the tx is pending, and
+                # transport errors are transient — keep polling either way.
                 logger.debug("Receipt poll for %s: %s", h[:18], exc)
+                receipt = None
+            if receipt is not None:
+                # Outside the try: a revert (TransactionReverted) is a final
+                # answer and must reach the caller, not be retried until timeout.
+                return self._parse_receipt(h, receipt)
             time.sleep(poll_interval)
 
         raise ConfirmationTimeout(
@@ -522,7 +533,9 @@ class TransactionManager:
         tx = self.build_tx(
             to=token_address,
             data=Web3.to_bytes(hexstr=calldata),
-            gas_limit=80_000,
+            # estimated (+20 %): proxy tokens such as USDC cost more than a
+            # plain ERC-20 approve, so a fixed limit can run out of gas
+            gas_limit=None,
         )
         receipt = self.send_and_confirm(tx, timeout=60)
         print(f"[TxManager] Approved {token_address[:10]}… for {spender[:10]}…")

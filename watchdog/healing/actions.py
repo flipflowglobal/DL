@@ -187,4 +187,10 @@ class HealingStrategy:
 
 
 # ── Module-level singleton ────────────────────────────────────────────────────
-healing_strategy = HealingStrategy()
+from watchdog.config import HEAL_COOLDOWN_SEC, HEAL_MAX_ATTEMPTS, HEAL_WINDOW_SEC  # noqa: E402
+
+healing_strategy = HealingStrategy(
+    cooldown_sec=HEAL_COOLDOWN_SEC,
+    max_attempts=HEAL_MAX_ATTEMPTS,
+    window_sec=HEAL_WINDOW_SEC,
+)

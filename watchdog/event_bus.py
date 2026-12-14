@@ -93,6 +93,10 @@ class WatchdogEvent:
 EventHandler = Callable[[WatchdogEvent], Coroutine]
 
 
+def _name(handler) -> str:
+    return getattr(handler, "__name__", None) or repr(handler)
+
+
 class EventBus:
     """
     Process-local async publish/subscribe event bus.
@@ -106,7 +110,9 @@ class EventBus:
         self._handlers: list[tuple[Optional[EventType], EventHandler]] = []
         self._running  = False
         self._task: Optional[asyncio.Task] = None
-        self._event_count = 0
+        self._event_count = 0        # events dispatched to handlers
+        self._published   = 0
+        self._dropped     = 0
 
     def subscribe(
         self,
@@ -121,31 +127,37 @@ class EventBus:
             event_type: filter to this type only, or None for all events.
         """
         self._handlers.append((event_type, handler))
-        logger.debug("Subscribed handler %s (filter=%s)", handler.__name__, event_type)
+        logger.debug("Subscribed handler %s (filter=%s)", _name(handler), event_type)
 
     async def publish(self, event: WatchdogEvent) -> None:
         """
         Enqueue an event.  Drops oldest if bus is full (non-blocking).
         """
+        self._published += 1
         try:
             self._queue.put_nowait(event)
-            self._event_count += 1
         except asyncio.QueueFull:
             logger.warning("EventBus full — dropping oldest event")
             try:
                 self._queue.get_nowait()
+                self._dropped += 1
             except asyncio.QueueEmpty:
                 pass
-            await self._queue.put(event)
+            try:
+                self._queue.put_nowait(event)
+            except asyncio.QueueFull:     # a racing publisher refilled it
+                self._dropped += 1
 
     async def start(self) -> None:
-        """Start the dispatch loop."""
+        """Start the dispatch loop (idempotent)."""
+        if self._task is not None and not self._task.done():
+            return
         self._running = True
         self._task    = asyncio.create_task(self._dispatch_loop(), name="event-bus")
         logger.info("EventBus started (capacity=%d)", self._queue.maxsize)
 
     async def stop(self) -> None:
-        """Drain remaining events and stop."""
+        """Stop the dispatch loop, then deliver any events still queued."""
         self._running = False
         if self._task:
             self._task.cancel()
@@ -153,6 +165,17 @@ class EventBus:
                 await self._task
             except asyncio.CancelledError:
                 pass
+            self._task = None
+        drained = 0
+        while True:
+            try:
+                event = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            await self._dispatch(event)
+            drained += 1
+        if drained:
+            logger.info("EventBus drained %d queued event(s) on stop", drained)
         logger.info("EventBus stopped (total events dispatched: %d)", self._event_count)
 
     async def _dispatch_loop(self) -> None:
@@ -163,21 +186,31 @@ class EventBus:
                 continue
             except asyncio.CancelledError:
                 break
+            await self._dispatch(event)
 
-            for filter_type, handler in self._handlers:
-                if filter_type is None or filter_type == event.event_type:
-                    try:
-                        await handler(event)
-                    except Exception as exc:
-                        logger.error(
-                            "Handler %s raised on %s: %s",
-                            handler.__name__, event.event_type, exc,
-                        )
+    async def _dispatch(self, event: WatchdogEvent) -> None:
+        """Deliver *event* to every matching handler (sync or async)."""
+        self._event_count += 1
+        for filter_type, handler in list(self._handlers):
+            if filter_type is None or filter_type == event.event_type:
+                try:
+                    result = handler(event)
+                    if asyncio.iscoroutine(result) or isinstance(result, asyncio.Future):
+                        await result
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.error(
+                        "Handler %s raised on %s: %s",
+                        _name(handler), event.event_type, exc,
+                    )
 
     @property
     def stats(self) -> dict:
         return {
             "events_dispatched": self._event_count,
+            "events_published":  self._published,
+            "events_dropped":    self._dropped,
             "queue_size":        self._queue.qsize(),
             "handlers":          len(self._handlers),
         }

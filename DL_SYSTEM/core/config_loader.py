@@ -8,39 +8,77 @@ os.getenv() directly, keeping credential access centralised.
 from __future__ import annotations
 
 import os
-from typing import Optional
+from typing import List, Optional
 
-from dotenv import load_dotenv
+# RPC_URL from the real process environment always wins over .env.
+_RPC_URL_FROM_PROCESS_ENV = bool(os.environ.get("RPC_URL"))
 
-load_dotenv()
-
-# Post-process .env to detect multiple RPC_URL entries and register them as fallbacks
 try:
-    _env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".env")
-    if os.path.exists(_env_path):
-        with open(_env_path, "r", encoding="utf-8") as f:
-            _rpc_urls = []
-            for line in f:
-                line = line.strip()
-                # Skip comments or empty lines
-                if not line or line.startswith("#"):
-                    continue
-                if line.startswith("RPC_URL="):
-                    val = line.split("=", 1)[1].strip()
-                    if val.startswith(('"', "'")) and val.endswith(val[0]):
-                        val = val[1:-1]
-                    if val and val not in _rpc_urls:
-                        _rpc_urls.append(val)
-            if _rpc_urls:
+    from dotenv import load_dotenv
+except ImportError:  # python-dotenv optional: plain environment still works
+    load_dotenv = None  # type: ignore[assignment]
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_ENV_PATH = os.path.join(_REPO_ROOT, ".env")
+
+if load_dotenv is not None:
+    load_dotenv(_ENV_PATH if os.path.exists(_ENV_PATH) else None)
+
+
+def _parse_env_rpc_urls(env_path: str) -> List[str]:
+    """Return every distinct RPC_URL value in *env_path*, in file order."""
+    urls: List[str] = []
+    with open(env_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].lstrip()
+            if not line.startswith("RPC_URL="):
+                continue
+            val = line.split("=", 1)[1].strip()
+            if len(val) >= 2 and val[0] in ('"', "'") and val.endswith(val[0]):
+                val = val[1:-1]
+            elif " #" in val:
+                val = val.split(" #", 1)[0].rstrip()
+            if val and val not in urls:
+                urls.append(val)
+    return urls
+
+
+# Multiple RPC_URL lines in .env: first is primary, the rest become
+# RPC_FALLBACK_URLS (a process-env RPC_URL stays primary).
+try:
+    if os.path.exists(_ENV_PATH):
+        _rpc_urls = _parse_env_rpc_urls(_ENV_PATH)
+        if _rpc_urls:
+            if _RPC_URL_FROM_PROCESS_ENV:
+                _primary = os.environ["RPC_URL"]
+                _extra = [u for u in _rpc_urls if u != _primary]
+            else:
                 os.environ["RPC_URL"] = _rpc_urls[0]
-                if len(_rpc_urls) > 1:
-                    existing_fallbacks = [u.strip() for u in os.getenv("RPC_FALLBACK_URLS", "").split(",") if u.strip()]
-                    for u in _rpc_urls[1:]:
-                        if u not in existing_fallbacks:
-                            existing_fallbacks.append(u)
-                    os.environ["RPC_FALLBACK_URLS"] = ",".join(existing_fallbacks)
-except Exception:
+                _extra = _rpc_urls[1:]
+            if _extra:
+                existing_fallbacks = [
+                    u.strip() for u in os.getenv("RPC_FALLBACK_URLS", "").split(",") if u.strip()
+                ]
+                for u in _extra:
+                    if u not in existing_fallbacks:
+                        existing_fallbacks.append(u)
+                os.environ["RPC_FALLBACK_URLS"] = ",".join(existing_fallbacks)
+except OSError:
     pass
+
+
+def _positive_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    value = int(raw)  # malformed value -> loud ValueError at import
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value}")
+    return value
 
 
 class Config:
@@ -58,4 +96,4 @@ class Config:
     LAYER3_PASSWORD:  Optional[str] = os.getenv("LAYER3_PASSWORD")
 
     # ── Orchestration ─────────────────────────────────────────────────────────
-    CYCLE_INTERVAL: int = int(os.getenv("DL_CYCLE_INTERVAL", "600"))
+    CYCLE_INTERVAL: int = _positive_int("DL_CYCLE_INTERVAL", 600)
